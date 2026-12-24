@@ -211,7 +211,7 @@ fn isBlankChar(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\r' or c == '\n';
 }
 
-fn hasNonEmptyReason(raw_after_eq: []const u8) bool {
+pub fn hasNonEmptyReason(raw_after_eq: []const u8) bool {
     var reason = std.mem.trim(u8, raw_after_eq, " \t\r\n");
     if (reason.len >= 2 and
         ((reason[0] == '"' and reason[reason.len - 1] == '"') or
@@ -595,6 +595,28 @@ test "stress: escaped empty reasons, multiple reason=, and line vs file duplicat
         const r = try parseTest(a, src, .{});
         try std.testing.expectEqual(@as(usize, 0), r.rejected.items.len);
         try std.testing.expect(r.map.isSuppressed("zig/checked-casts", 2));
+    }
+}
+
+test "go security heuristic rules require reason" {
+    const ids = [_][]const u8{
+        "security/sql-no-concat",
+        "security/no-plain-zeroize",
+        "security/zip-slip",
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for (ids) |id| {
+        const bare_src = try std.fmt.allocPrint(
+            a,
+            "// codestyle:ignore {s}\nconst x = 1;\n",
+            .{id},
+        );
+        const bare = try parseTest(a, bare_src, .{});
+        try std.testing.expectEqual(@as(usize, 0), bare.map.entries.items.len);
+        try std.testing.expectEqual(Reason.heuristic_without_reason, bare.rejected.items[0].reason);
     }
 }
 

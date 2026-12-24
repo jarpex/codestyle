@@ -411,3 +411,185 @@ test "wave017 reports removed-array-mul and sibling rules even with parse errors
     try std.testing.expect(std.mem.indexOf(u8, res.text, "zig/removed-build-args") != null);
     try std.testing.expect(std.mem.indexOf(u8, res.text, "zig/syntax-error") != null);
 }
+
+test "Go valid, go.mod, style_only, and invalid fixtures follow profile contract" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const valid = try runCapture(a, "tests/fixtures/go/valid.go", .clippy, .strict);
+    try std.testing.expectEqual(@as(u8, 0), valid.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), valid.text.len);
+
+    const gomod = try runCaptureOpts(a, "tests/fixtures/go/go.mod", .clippy, .strict, true);
+    try std.testing.expectEqual(@as(u8, 0), gomod.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), gomod.text.len);
+
+    const style_strict = try runCapture(a, "tests/fixtures/go/style_only.go", .clippy, .strict);
+    try std.testing.expectEqual(@as(u8, 0), style_strict.exit_code);
+    try std.testing.expect(
+        std.mem.indexOf(u8, style_strict.text, "warning[style/line-length]") != null,
+    );
+
+    const style_err = try runCaptureOpts(
+        a,
+        "tests/fixtures/go/style_only.go",
+        .clippy,
+        .strict,
+        true,
+    );
+    try std.testing.expectEqual(@as(u8, 1), style_err.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, style_err.text, "error[style/line-length]") != null);
+
+    const inv = try runCapture(a, "tests/fixtures/go/invalid.go", .clippy, .strict);
+    try std.testing.expectEqual(@as(u8, 1), inv.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, inv.text, "go/no-build-tag-drift") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inv.text, "go/no-ignored-nolint") != null);
+}
+
+test "Go fuses abort analysis on NUL byte and syntax errors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const nul_path = "zig-out/tmp_nul.go";
+    try std.Io.Dir.cwd().writeFile(
+        std.testing.io,
+        .{ .sub_path = nul_path, .data = "package main\x00\n" },
+    );
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, nul_path) catch {};
+
+    const nul_res = try runCapture(a, nul_path, .clippy, .default);
+    try std.testing.expectEqual(@as(u8, 1), nul_res.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, nul_res.text, "go/invalid-nul-byte") != null);
+
+    const syn_path = "zig-out/tmp_syn.go";
+    try std.Io.Dir.cwd().writeFile(
+        std.testing.io,
+        .{ .sub_path = syn_path, .data = "package main\nfunc broken( {}\n" },
+    );
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, syn_path) catch {};
+
+    const syn_res = try runCapture(a, syn_path, .clippy, .default);
+    try std.testing.expectEqual(@as(u8, 1), syn_res.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, syn_res.text, "go/syntax-error") != null);
+}
+
+test "Go profile x strict_style matrix for exit codes and SARIF levels" {
+    const Case = struct {
+        profile: table.Profile,
+        strict_style: bool,
+        want_exit: u8,
+        want_style_level: []const u8,
+        want_mig_level: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .profile = .default,
+            .strict_style = false,
+            .want_exit = 0,
+            .want_style_level = "warning",
+            .want_mig_level = "none",
+        },
+        .{
+            .profile = .default,
+            .strict_style = true,
+            .want_exit = 1,
+            .want_style_level = "error",
+            .want_mig_level = "none",
+        },
+        .{
+            .profile = .strict,
+            .strict_style = false,
+            .want_exit = 0,
+            .want_style_level = "warning",
+            .want_mig_level = "none",
+        },
+        .{
+            .profile = .strict,
+            .strict_style = true,
+            .want_exit = 1,
+            .want_style_level = "error",
+            .want_mig_level = "none",
+        },
+        .{
+            .profile = .migration,
+            .strict_style = false,
+            .want_exit = 0,
+            .want_style_level = "warning",
+            .want_mig_level = "note",
+        },
+        .{
+            .profile = .migration,
+            .strict_style = true,
+            .want_exit = 1,
+            .want_style_level = "error",
+            .want_mig_level = "note",
+        },
+    };
+
+    for (cases) |c| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const valid = try runCaptureOpts(
+            a,
+            "tests/fixtures/go/valid.go",
+            .clippy,
+            c.profile,
+            c.strict_style,
+        );
+        try std.testing.expectEqual(@as(u8, 0), valid.exit_code);
+        try std.testing.expectEqual(@as(usize, 0), valid.text.len);
+
+        const gomod = try runCaptureOpts(
+            a,
+            "tests/fixtures/go/go.mod",
+            .clippy,
+            c.profile,
+            c.strict_style,
+        );
+        try std.testing.expectEqual(@as(u8, 0), gomod.exit_code);
+        try std.testing.expectEqual(@as(usize, 0), gomod.text.len);
+
+        const inv = try runCaptureOpts(
+            a,
+            "tests/fixtures/go/invalid.go",
+            .clippy,
+            c.profile,
+            c.strict_style,
+        );
+        try std.testing.expectEqual(@as(u8, 1), inv.exit_code);
+
+        const sarif = try runCaptureOpts(
+            a,
+            "tests/fixtures/go/style_only.go",
+            .sarif,
+            c.profile,
+            c.strict_style,
+        );
+        try std.testing.expectEqual(c.want_exit, sarif.exit_code);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, sarif.text, .{});
+        defer parsed.deinit();
+        const run0 = parsed.value.object.get("runs").?.array.items[0].object;
+        const rules = run0.get("tool").?.object.get("driver").?.object.get("rules").?.array.items;
+        for (rules) |r| {
+            const obj = r.object;
+            const id = obj.get("id").?.string;
+            const lvl = obj.get("defaultConfiguration").?.object.get("level").?.string;
+            if (std.mem.eql(u8, id, "go/compact-guards") or
+                std.mem.eql(u8, id, "go/short-local-names") or
+                std.mem.eql(u8, id, "style/line-length"))
+            {
+                try std.testing.expectEqualStrings(c.want_style_level, lvl);
+            }
+            if (std.mem.eql(u8, id, "migration/go126-new-expr") or
+                std.mem.eql(u8, id, "migration/go127-stdlib"))
+            {
+                try std.testing.expectEqualStrings(c.want_mig_level, lvl);
+            }
+        }
+    }
+}

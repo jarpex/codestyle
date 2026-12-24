@@ -18,6 +18,8 @@ pub const Allowlists = struct {
     /// Function names exempt from `zig/fn-naming`, on top of `main` and
     /// C-ABI functions. Entries are exact names, not paths.
     fn_naming: []const []const u8 = &.{},
+    /// Go files allowed to use `unsafe.Pointer`, `uintptr` arithmetic, and cgo.
+    go_ffi: []const []const u8 = &.{},
     /// Naming convention for Zig functions (`camel_case` matches Zig std).
     fn_naming_style: FnNamingStyle = .camel_case,
 
@@ -42,6 +44,10 @@ pub const Allowlists = struct {
         return matches(self.direct_posix, file_path);
     }
 
+    pub fn allowsGoFfi(self: Allowlists, file_path: []const u8) bool {
+        return matches(self.go_ffi, file_path);
+    }
+
     /// True when `name` is listed in `fn_naming`. Entries are exact names.
     pub fn allowsFnName(self: Allowlists, name: []const u8) bool {
         for (self.fn_naming) |allowed| {
@@ -60,6 +66,7 @@ const FileConfig = struct {
     raw_identifiers: ?[][]const u8 = null,
     direct_posix: ?[][]const u8 = null,
     fn_naming: ?[][]const u8 = null,
+    go_ffi: ?[][]const u8 = null,
     fn_naming_style: ?[]const u8 = null,
 };
 
@@ -102,6 +109,7 @@ pub fn load(allocator: std.mem.Allocator, io: std.Io, root: []const u8) LoadErro
     result.raw_identifiers = try adopt(allocator, cfg.raw_identifiers, result.raw_identifiers);
     result.direct_posix = try adopt(allocator, cfg.direct_posix, result.direct_posix);
     result.fn_naming = try adopt(allocator, cfg.fn_naming, result.fn_naming);
+    result.go_ffi = try adopt(allocator, cfg.go_ffi, result.go_ffi);
     result.fn_naming_style = try parseFnNamingStyle(cfg.fn_naming_style, result.fn_naming_style);
 
     return result;

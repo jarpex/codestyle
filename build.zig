@@ -26,6 +26,13 @@ pub fn build(b: *std.Build) void {
         .flags = &.{ "-std=c99", "-Wno-everything" },
     });
 
+    // 3. Tree-sitter Go grammar
+    mod.addIncludePath(b.path("vendor/tree-sitter-go/src"));
+    mod.addCSourceFile(.{
+        .file = b.path("vendor/tree-sitter-go/src/parser.c"),
+        .flags = &.{ "-std=c99", "-Wno-everything" },
+    });
+
     const exe = b.addExecutable(.{
         .name = "codestyle",
         .root_module = mod,

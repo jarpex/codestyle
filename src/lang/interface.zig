@@ -71,6 +71,9 @@ pub const empty_suppressions = suppression.Map{};
 pub const Language = struct {
     id: []const u8,
     extensions: []const []const u8,
+    /// Exact basenames (e.g. "go.mod") matched before `extensions`, so a
+    /// manifest does not claim unrelated files sharing the same suffix.
+    filenames: []const []const u8 = &.{},
     /// Null for frontends that parse with the host compiler instead of
     /// Tree-sitter. The runner then calls run_ast_checks with a null tree.
     get_grammar: ?*const fn () ?*const ts.c.TSLanguage = null,

@@ -690,6 +690,185 @@ pub const rules = [_]RuleDef{
         .description = "Build.args is removed in 0.17",
     },
 
+    // Go raw text rules (src/lang/go/raw_rules.zig)
+    .{
+        .id = "go/no-build-tag-drift",
+        .default_severity = .warning,
+        .strict_severity = .err,
+        .description = "Legacy // +build tag or //go:build mismatch with OS filename suffix",
+    },
+    .{
+        .id = "go/no-ignored-nolint",
+        .default_severity = .warning,
+        .strict_severity = .err,
+        .description = "Directive //nolint lacks rule ID or non-empty reason=",
+    },
+
+    // Go style rules (escalate only with --strict-style)
+    .{
+        .id = "go/compact-guards",
+        .default_severity = .warning,
+        .strict_severity = .warning,
+        .description = "Prefer early return guard clause over deep else after error check",
+    },
+    .{
+        .id = "go/short-local-names",
+        .default_severity = .warning,
+        .strict_severity = .warning,
+        .description = "Overly verbose local variable name in a short function",
+    },
+
+    // Go AST rules: structure, arithmetic, errors, resources, concurrency
+    .{
+        .id = "go/max-params",
+        .default_severity = .warning,
+        .strict_severity = .err,
+        .description = "Function has more than 5 parameters",
+    },
+    .{
+        .id = "go/no-naked-returns",
+        .default_severity = .warning,
+        .strict_severity = .err,
+        .description = "Naked return in a function with named returns longer than 10 lines",
+    },
+    .{
+        .id = "go/no-init-abuse",
+        .default_severity = .warning,
+        .strict_severity = .err,
+        .description = "Multiple init() functions or network/file I/O inside init()",
+    },
+    .{
+        .id = "go/pow2-shift-hint",
+        .default_severity = .warning,
+        .strict_severity = .warning,
+        .description = "Unsigned power-of-two multiplication or division can use bit shift",
+    },
+    .{
+        .id = "go/explicit-error-wrap",
+        .default_severity = .warning,
+        .strict_severity = .err,
+        .description = "fmt.Errorf call does not wrap the underlying error with %w",
+    },
+    .{
+        .id = "go/bounded-io",
+        .default_severity = .err,
+        .description = "Unbounded io.ReadAll call without LimitReader or MaxBytesReader",
+    },
+    .{
+        .id = "go/http-client-timeout",
+        .default_severity = .warning,
+        .strict_severity = .err,
+        .description = "http.Client literal lacks Timeout or custom Transport",
+    },
+    .{
+        .id = "go/no-regex-in-loop",
+        .default_severity = .warning,
+        .strict_severity = .err,
+        .description = "regexp.Compile or MustCompile called inside a loop",
+    },
+    .{
+        .id = "go/prealloc-slice",
+        .default_severity = .warning,
+        .strict_severity = .err,
+        .description = "Slice initialized with zero capacity before loop append",
+    },
+    .{
+        .id = "go/no-string-bytes-churn",
+        .default_severity = .warning,
+        .strict_severity = .err,
+        .description = "Repeated []byte/string conversion inside a loop",
+    },
+    .{
+        .id = "go/errgroup-or-cancel",
+        .default_severity = .err,
+        .description = "Goroutine launched in a loop without WaitGroup, errgroup, or context",
+    },
+    .{
+        .id = "go/defer-in-loop",
+        .default_severity = .warning,
+        .strict_severity = .err,
+        .description = "defer statement inside a loop delays resource release",
+    },
+    .{
+        .id = "go/json-disallow-unknown",
+        .default_severity = .warning,
+        .strict_severity = .err,
+        .description = "json.NewDecoder used without DisallowUnknownFields",
+    },
+    .{
+        .id = "go/context-required",
+        .default_severity = .err,
+        .description = "Exported I/O or network function lacks a context.Context parameter",
+    },
+
+    // Go security rules (src/lang/go/ast_rules.zig)
+    .{
+        .id = "security/no-unsafe-outside-ffi",
+        .default_severity = .err,
+        .description = "unsafe.Pointer, uintptr arithmetic, or cgo used outside FFI boundary",
+    },
+    .{
+        .id = "security/no-weak-crypto",
+        .default_severity = .err,
+        .description = "Weak crypto primitive or math/rand used in security context",
+    },
+    .{
+        .id = "security/no-tls-insecure",
+        .default_severity = .err,
+        .description = "TLS verification disabled or minimum TLS version lowered below 1.2",
+    },
+    .{
+        .id = "security/exec-no-shell-interp",
+        .default_severity = .err,
+        .description = "Non-constant shell command passed to exec.Command sh/bash -c",
+    },
+    .{
+        .id = "security/sql-no-concat",
+        .default_severity = .err,
+        .description = "SQL query built with string concatenation or fmt.Sprintf",
+    },
+    .{
+        .id = "security/no-plain-zeroize",
+        .default_severity = .warning,
+        .strict_severity = .err,
+        .description = "Plain clear(buf) before return or cleanup may be optimized away",
+    },
+    .{
+        .id = "security/zip-slip",
+        .default_severity = .err,
+        .description = "Archive extraction joins paths without Clean/traversal guard",
+    },
+
+    // Go migration rules (src/lang/go/ast_rules.zig)
+    .{
+        .id = "migration/go126-new-expr",
+        .default_severity = .off,
+        .strict_severity = .off,
+        .migration_severity = .note,
+        .description = "Pointer-to-value helper pattern replaceable by Go 1.26 new(expr)",
+    },
+    .{
+        .id = "migration/go127-stdlib",
+        .default_severity = .off,
+        .strict_severity = .off,
+        .migration_severity = .note,
+        .description = "Legacy stdlib helper replaceable by modern slices/io/os APIs",
+    },
+
+    // Go input fuses (src/lang/go/raw_rules.zig and index.zig)
+    .{
+        .id = "go/invalid-nul-byte",
+        .default_severity = .err,
+        .strict_severity = .err,
+        .description = "Source file contains an embedded NUL byte (0x00)",
+    },
+    .{
+        .id = "go/syntax-error",
+        .default_severity = .err,
+        .strict_severity = .err,
+        .description = "Source file does not parse",
+    },
+
     // Zig input fuses (src/lang/zig/source.zig)
     .{
         .id = "zig/invalid-nul-byte",
@@ -730,7 +909,9 @@ pub fn severityOf(r: RuleDef, profile: Profile) diagnostic.Severity {
 
 /// True when the rule belongs to the pure formatting/style family.
 pub fn isStyleRule(rule_id: []const u8) bool {
-    return std.mem.startsWith(u8, rule_id, "style/");
+    return std.mem.startsWith(u8, rule_id, "style/") or
+        std.mem.eql(u8, rule_id, "go/compact-guards") or
+        std.mem.eql(u8, rule_id, "go/short-local-names");
 }
 
 /// Effective severity for a rule under `profile` and `--strict-style`.
@@ -761,6 +942,8 @@ pub fn isFuse(rule_id: []const u8) bool {
         "zig/invalid-nul-byte",
         "zig/input-too-deep",
         "zig/syntax-error",
+        "go/invalid-nul-byte",
+        "go/syntax-error",
     };
     for (fuses) |id| {
         if (std.mem.eql(u8, id, rule_id)) return true;
@@ -796,6 +979,17 @@ pub fn isHeuristic(rule_id: []const u8) bool {
         "zig/clock-error-sets",
         "zig/component-iterator-infallible",
         "zig/tar-traversal-sanitize",
+        "go/context-required",
+        "go/pow2-shift-hint",
+        "go/explicit-error-wrap",
+        "go/http-client-timeout",
+        "go/prealloc-slice",
+        "go/no-string-bytes-churn",
+        "go/errgroup-or-cancel",
+        "go/json-disallow-unknown",
+        "security/sql-no-concat",
+        "security/no-plain-zeroize",
+        "security/zip-slip",
     };
     for (heuristic) |id| {
         if (std.mem.eql(u8, id, rule_id)) return true;
@@ -832,6 +1026,8 @@ test "style rules stay warnings in strict unless strict_style is set" {
         "style/mandatory-braces",
         "style/brace-placement",
         "style/operator-linebreak",
+        "go/compact-guards",
+        "go/short-local-names",
     };
     for (style_rules) |id| {
         const r = findRule(id) orelse return error.TestUnexpectedResult;

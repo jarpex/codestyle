@@ -47,6 +47,7 @@ pub const C = struct {
 
     pub extern "c" fn ts_node_type(self: TSNode) ?[*:0]const u8;
     pub extern "c" fn ts_node_is_null(self: TSNode) bool;
+    pub extern "c" fn ts_node_has_error(self: TSNode) bool;
     pub extern "c" fn ts_node_start_byte(self: TSNode) u32;
     pub extern "c" fn ts_node_end_byte(self: TSNode) u32;
     pub extern "c" fn ts_node_start_point(self: TSNode) TSPoint;
@@ -68,7 +69,9 @@ pub const C = struct {
 pub const c = C;
 
 pub extern fn tree_sitter_c() ?*const c.TSLanguage;
+pub extern fn tree_sitter_go() ?*const c.TSLanguage;
 pub const getLanguageC = tree_sitter_c;
+pub const getLanguageGo = tree_sitter_go;
 
 const Span = @import("diagnostic.zig").Span;
 
@@ -110,6 +113,10 @@ pub fn isNull(node: c.TSNode) bool {
     return c.ts_node_is_null(node);
 }
 
+pub fn hasError(node: c.TSNode) bool {
+    return c.ts_node_has_error(node);
+}
+
 pub fn childCount(node: c.TSNode) u32 {
     return c.ts_node_child_count(node);
 }
@@ -142,4 +149,20 @@ pub fn prevSibling(node: c.TSNode) ?c.TSNode {
     const res = c.ts_node_prev_sibling(node);
     if (c.ts_node_is_null(res)) return null;
     return res;
+}
+
+test "tree_sitter_go parses valid Go and reports syntax errors" {
+    const parser = c.ts_parser_new() orelse return error.TestUnexpectedResult;
+    defer c.ts_parser_delete(parser);
+    try std.testing.expect(c.ts_parser_set_language(parser, tree_sitter_go()));
+
+    const ok_src = "package main\nfunc main() {}\n";
+    const ok_tree = c.ts_parser_parse_string(parser, null, ok_src.ptr, @intCast(ok_src.len)).?;
+    defer c.ts_tree_delete(ok_tree);
+    try std.testing.expect(!hasError(c.ts_tree_root_node(ok_tree)));
+
+    const bad_src = "package main\nfunc main( {}\n";
+    const bad_tree = c.ts_parser_parse_string(parser, null, bad_src.ptr, @intCast(bad_src.len)).?;
+    defer c.ts_tree_delete(bad_tree);
+    try std.testing.expect(hasError(c.ts_tree_root_node(bad_tree)));
 }

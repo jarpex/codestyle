@@ -14,6 +14,10 @@ pub const Options = struct {
     max_line_len: usize = 100,
     /// Message text is fixed, not formatted, so a rule id keeps one wording.
     line_len_message: []const u8 = "Line exceeds 100 columns",
+    /// Exclude line comments containing `http://` or `https://` from line-length.
+    skip_url_comments: bool = false,
+    /// Exclude `//go:generate` directives from line-length.
+    skip_go_generate: bool = false,
 };
 
 const TAB_WIDTH: usize = 4;
@@ -78,6 +82,21 @@ fn checkIndent(
     );
 }
 
+fn shouldSkipLineLength(line: []const u8, options: Options) bool {
+    const trimmed = std.mem.trimStart(u8, line, " \t");
+    if (options.skip_go_generate and std.mem.startsWith(u8, trimmed, "//go:generate")) {
+        return true;
+    }
+    if (options.skip_url_comments and std.mem.startsWith(u8, trimmed, "//")) {
+        if (std.mem.indexOf(u8, trimmed, "http://") != null or
+            std.mem.indexOf(u8, trimmed, "https://") != null)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn checkLineLength(
     ctx: *Context,
     line: []const u8,
@@ -85,6 +104,7 @@ fn checkLineLength(
     offset: usize,
     options: Options,
 ) interface.CheckError!void {
+    if (shouldSkipLineLength(line, options)) return;
     var width: usize = 0;
     var limit_col: ?usize = null;
     for (line) |ch| {
@@ -169,4 +189,42 @@ pub fn run(ctx: *Context, options: Options) interface.CheckError!void {
         try checkLineLength(ctx, line, line_no, offset, options);
         try checkIndent(ctx, line, line_no, offset, options.indent);
     }
+}
+
+test "line-length skip flags preserve defaults and exclude URLs and go:generate" {
+    const diagnostic = @import("diagnostic.zig");
+    const url_line =
+        "// https://example.com/" ++
+        "very/long/path/that/clearly/exceeds/one/hundred/columns/" ++
+        "easily/for/testing/purposes/index.html\n";
+    const gen_line =
+        "//go:generate mockgen -source=very/long/path/to/interface/file.go " ++
+        "-destination=very/long/path/to/mock/output.go\n";
+
+    var def_diags = std.ArrayList(diagnostic.Diagnostic).empty;
+    defer def_diags.deinit(std.testing.allocator);
+    var def_ctx = Context{
+        .allocator = std.testing.allocator,
+        .file_path = "test.zig",
+        .source = url_line,
+        .diagnostics = &def_diags,
+    };
+    try run(&def_ctx, .{ .indent = .spaces4, .max_line_len = 100 });
+    try std.testing.expectEqual(@as(usize, 1), def_diags.items.len);
+
+    var go_diags = std.ArrayList(diagnostic.Diagnostic).empty;
+    defer go_diags.deinit(std.testing.allocator);
+    var go_ctx = Context{
+        .allocator = std.testing.allocator,
+        .file_path = "test.go",
+        .source = url_line ++ gen_line,
+        .diagnostics = &go_diags,
+    };
+    try run(&go_ctx, .{
+        .indent = .tabs,
+        .max_line_len = 100,
+        .skip_url_comments = true,
+        .skip_go_generate = true,
+    });
+    try std.testing.expectEqual(@as(usize, 0), go_diags.items.len);
 }

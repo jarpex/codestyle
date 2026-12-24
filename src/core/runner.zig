@@ -129,8 +129,7 @@ pub fn run(
     var has_errors = false;
 
     for (file_paths.items) |file_path| {
-        const ext = std.Io.Dir.path.extension(file_path);
-        const lang = registry.findByExtension(ext) orelse continue;
+        const lang = registry.findByPath(file_path) orelse continue;
 
         _ = file_arena.reset(.retain_capacity);
         const arena_allocator = file_arena.allocator();

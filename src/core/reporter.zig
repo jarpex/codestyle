@@ -569,4 +569,21 @@ test "sarif rule levels follow the active profile" {
         const want = table.effectiveSeverity(expected, .strict, true).toSarifLevel();
         try std.testing.expectEqualStrings(want, strict_style_rules[i].default_configuration.level);
     }
+
+    const go_style_ids = [_][]const u8{ "go/compact-guards", "go/short-local-names" };
+    for (go_style_ids) |id| {
+        var found_strict = false;
+        var found_strict_style = false;
+        for (strict_rules) |r| {
+            if (!std.mem.eql(u8, r.id, id)) continue;
+            found_strict = true;
+            try std.testing.expectEqualStrings("warning", r.default_configuration.level);
+        }
+        for (strict_style_rules) |r| {
+            if (!std.mem.eql(u8, r.id, id)) continue;
+            found_strict_style = true;
+            try std.testing.expectEqualStrings("error", r.default_configuration.level);
+        }
+        try std.testing.expect(found_strict and found_strict_style);
+    }
 }
