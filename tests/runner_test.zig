@@ -13,11 +13,12 @@ const Capture = struct {
 
 /// Run the analyzer over `path` into a fixed buffer and return the exit code
 /// plus everything the reporter wrote. The buffer is arena-owned.
-fn runCapture(
+fn runCaptureOpts(
     arena: std.mem.Allocator,
     path: []const u8,
     format: reporter.Format,
     profile: table.Profile,
+    strict_style: bool,
 ) !Capture {
     const paths = [_][]const u8{path};
     const buf = try arena.alloc(u8, capture_capacity);
@@ -26,8 +27,18 @@ fn runCapture(
         .format = format,
         .no_color = true,
         .profile = profile,
+        .strict_style = strict_style,
     });
     return .{ .exit_code = exit_code, .text = buf[0..writer.end] };
+}
+
+fn runCapture(
+    arena: std.mem.Allocator,
+    path: []const u8,
+    format: reporter.Format,
+    profile: table.Profile,
+) !Capture {
+    return runCaptureOpts(arena, path, format, profile, false);
 }
 
 test "valid C fixture analyzes clean" {
@@ -114,7 +125,7 @@ test "SARIF output carries results and the full rule catalog" {
     }
 }
 
-test "strict profile escalates style findings to err" {
+test "style findings stay warnings in strict and escalate with strict_style" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -133,9 +144,23 @@ test "strict profile escalates style findings to err" {
         .clippy,
         .strict,
     );
-    try std.testing.expectEqual(@as(u8, 1), strict_result.exit_code);
+    try std.testing.expectEqual(@as(u8, 0), strict_result.exit_code);
     try std.testing.expect(
-        std.mem.indexOf(u8, strict_result.text, "error[style/line-length]") != null,
+        std.mem.indexOf(u8, strict_result.text, "warning[style/line-length]") != null,
+    );
+
+    var style_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer style_arena.deinit();
+    const style_result = try runCaptureOpts(
+        style_arena.allocator(),
+        "tests/fixtures/c/style_only.c",
+        .clippy,
+        .strict,
+        true,
+    );
+    try std.testing.expectEqual(@as(u8, 1), style_result.exit_code);
+    try std.testing.expect(
+        std.mem.indexOf(u8, style_result.text, "error[style/line-length]") != null,
     );
 }
 
@@ -182,7 +207,7 @@ test "valid Zig fixture analyzes clean under strict" {
     try std.testing.expectEqual(@as(usize, 0), result.text.len);
 }
 
-test "Zig style_only fixture escalates under strict" {
+test "Zig style_only fixture warns in strict and fails with strict_style" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
@@ -203,9 +228,21 @@ test "Zig style_only fixture escalates under strict" {
         .clippy,
         .strict,
     );
-    try std.testing.expectEqual(@as(u8, 1), strict_res.exit_code);
+    try std.testing.expectEqual(@as(u8, 0), strict_res.exit_code);
     try std.testing.expect(
-        std.mem.indexOf(u8, strict_res.text, "error[style/line-length]") != null,
+        std.mem.indexOf(u8, strict_res.text, "warning[style/line-length]") != null,
+    );
+
+    const style_res = try runCaptureOpts(
+        arena.allocator(),
+        "tests/fixtures/zig/style_only.zig",
+        .clippy,
+        .strict,
+        true,
+    );
+    try std.testing.expectEqual(@as(u8, 1), style_res.exit_code);
+    try std.testing.expect(
+        std.mem.indexOf(u8, style_res.text, "error[style/line-length]") != null,
     );
 }
 
@@ -237,4 +274,140 @@ test "invalid Zig fixture reports safety, complexity, and migration rules" {
     try std.testing.expectEqual(@as(u8, 1), mig_res.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, mig_res.text, "zig/deprecated-gpa") != null);
     try std.testing.expect(std.mem.indexOf(u8, mig_res.text, "zig/stream-too-long") != null);
+}
+
+test "profile x strict_style matrix for exit codes, SARIF, and suppressions" {
+    const Case = struct {
+        profile: table.Profile,
+        strict_style: bool,
+        want_exit: u8,
+        want_level: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .profile = .default, .strict_style = false, .want_exit = 0, .want_level = "warning" },
+        .{ .profile = .default, .strict_style = true, .want_exit = 1, .want_level = "error" },
+        .{ .profile = .strict, .strict_style = false, .want_exit = 0, .want_level = "warning" },
+        .{ .profile = .strict, .strict_style = true, .want_exit = 1, .want_level = "error" },
+        .{ .profile = .migration, .strict_style = false, .want_exit = 0, .want_level = "warning" },
+        .{ .profile = .migration, .strict_style = true, .want_exit = 1, .want_level = "error" },
+    };
+
+    for (cases) |c| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const res = try runCaptureOpts(
+            a,
+            "tests/fixtures/zig/style_only.zig",
+            .sarif,
+            c.profile,
+            c.strict_style,
+        );
+        try std.testing.expectEqual(c.want_exit, res.exit_code);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, res.text, .{});
+        defer parsed.deinit();
+        const run0 = parsed.value.object.get("runs").?.array.items[0].object;
+        const result0 = run0.get("results").?.array.items[0].object;
+        try std.testing.expectEqualStrings("style/line-length", result0.get("ruleId").?.string);
+        try std.testing.expectEqualStrings(c.want_level, result0.get("level").?.string);
+
+        const rules = run0.get("tool").?.object.get("driver").?.object.get("rules").?.array.items;
+        var matched_rule = false;
+        for (rules) |r| {
+            const obj = r.object;
+            if (!std.mem.eql(u8, obj.get("id").?.string, "style/line-length")) continue;
+            matched_rule = true;
+            const cfg = obj.get("defaultConfiguration").?.object;
+            try std.testing.expectEqualStrings(c.want_level, cfg.get("level").?.string);
+        }
+        try std.testing.expect(matched_rule);
+    }
+
+    // Suppressed style/line-length must stay exit 0 even with migration + strict_style.
+    var sup_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer sup_arena.deinit();
+    const a = sup_arena.allocator();
+    const tmp_path = "zig-out/tmp_suppressed_style.zig";
+    const src =
+        "//! codestyle:ignore-file style/line-length\n" ++
+        "pub fn f(a: u32, b: u32) u32 {\n" ++
+        "    return a + b + a + b + a + b + a + b + a + b + a + b + a + b + a + b + " ++
+        "a + b + a + b + a + b + 1234;\n" ++
+        "}\n";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = tmp_path, .data = src });
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, tmp_path) catch {};
+
+    const sup_res = try runCaptureOpts(a, tmp_path, .sarif, .migration, true);
+    try std.testing.expectEqual(@as(u8, 0), sup_res.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, sup_res.text, "\"suppressions\"") != null);
+}
+
+test "mixed suppressed and active error exits 1 under migration + strict_style" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tmp_path = "zig-out/tmp_mixed_style.zig";
+    const src =
+        "//! codestyle:ignore-file style/line-length\n" ++
+        "pub fn f(a: u32, b: u32) u32 {\n" ++
+        "\treturn a + b + a + b + a + b + a + b + a + b + a + b + a + b + a + b + " ++
+        "a + b + a + b + a + b + 1234;\n" ++
+        "}\n";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = tmp_path, .data = src });
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, tmp_path) catch {};
+
+    const res = try runCaptureOpts(a, tmp_path, .sarif, .migration, true);
+    try std.testing.expectEqual(@as(u8, 1), res.exit_code);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, res.text, .{});
+    defer parsed.deinit();
+    const run0 = parsed.value.object.get("runs").?.array.items[0].object;
+    const results = run0.get("results").?.array.items;
+
+    var saw_suppressed_len = false;
+    var saw_active_indent_err = false;
+    for (results) |item| {
+        const obj = item.object;
+        const id = obj.get("ruleId").?.string;
+        const level = obj.get("level").?.string;
+        const has_sup = obj.get("suppressions") != null;
+        if (std.mem.eql(u8, id, "style/line-length") and has_sup) saw_suppressed_len = true;
+        if (std.mem.eql(u8, id, "style/indent") and !has_sup and
+            std.mem.eql(u8, level, "error")) saw_active_indent_err = true;
+    }
+    try std.testing.expect(saw_suppressed_len);
+    try std.testing.expect(saw_active_indent_err);
+}
+
+test "wave017 reports removed-array-mul and sibling rules even with parse errors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const tmp_dir = "zig-out/tmp_wave017";
+    const tmp_path = "zig-out/tmp_wave017/build.zig";
+    std.Io.Dir.cwd().createDirPath(std.testing.io, tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_dir) catch {};
+
+    const src =
+        "pub fn build(b: *std.Build) void {\n" ++
+        "    const repeated = \"ab\" ** 3;\n" ++
+        "    errdefer |err| { _ = err; }\n" ++
+        "    const args = b.args;\n" ++
+        "    const broken = ;\n" ++
+        "    _ = repeated;\n" ++
+        "    _ = args;\n" ++
+        "    _ = broken;\n" ++
+        "}\n";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = tmp_path, .data = src });
+
+    const res = try runCaptureOpts(a, tmp_path, .clippy, .migration, false);
+    try std.testing.expectEqual(@as(u8, 1), res.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, res.text, "zig/removed-array-mul") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.text, "zig/removed-errdefer-capture") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.text, "zig/removed-build-args") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.text, "zig/syntax-error") != null);
 }

@@ -24,25 +24,25 @@ pub const rules = [_]RuleDef{
     .{
         .id = "style/indent",
         .default_severity = .warning,
-        .strict_severity = .err,
+        .strict_severity = .warning,
         .description = "Indentation does not match the language indent style",
     },
     .{
         .id = "style/line-length",
         .default_severity = .warning,
-        .strict_severity = .err,
+        .strict_severity = .warning,
         .description = "Line exceeds the column limit",
     },
     .{
         .id = "style/line-endings",
         .default_severity = .warning,
-        .strict_severity = .err,
+        .strict_severity = .warning,
         .description = "CRLF line endings detected",
     },
     .{
         .id = "style/trailing-whitespace",
         .default_severity = .warning,
-        .strict_severity = .err,
+        .strict_severity = .warning,
         .description = "Line contains trailing whitespace before newline",
     },
 
@@ -101,19 +101,19 @@ pub const rules = [_]RuleDef{
     .{
         .id = "style/mandatory-braces",
         .default_severity = .warning,
-        .strict_severity = .err,
+        .strict_severity = .warning,
         .description = "Control block body must be enclosed in braces '{ ... }'",
     },
     .{
         .id = "style/brace-placement",
         .default_severity = .warning,
-        .strict_severity = .err,
+        .strict_severity = .warning,
         .description = "Invalid brace placement",
     },
     .{
         .id = "style/operator-linebreak",
         .default_severity = .warning,
-        .strict_severity = .err,
+        .strict_severity = .warning,
         .description = "Binary operator placed at the end of a broken line",
     },
     // C99 AST rules: types and scope
@@ -199,7 +199,7 @@ pub const rules = [_]RuleDef{
     .{
         .id = "c/bitwise-pow2",
         .default_severity = .warning,
-        .strict_severity = .err,
+        .strict_severity = .warning,
         .description = "Multiplication or division by a constant power of two",
     },
     .{
@@ -728,6 +728,24 @@ pub fn severityOf(r: RuleDef, profile: Profile) diagnostic.Severity {
     };
 }
 
+/// True when the rule belongs to the pure formatting/style family.
+pub fn isStyleRule(rule_id: []const u8) bool {
+    return std.mem.startsWith(u8, rule_id, "style/");
+}
+
+/// Effective severity for a rule under `profile` and `--strict-style`.
+/// Pure `style/*` rules stay warnings under `--profile=strict` unless
+/// `strict_style` is explicitly enabled.
+pub fn effectiveSeverity(
+    r: RuleDef,
+    profile: Profile,
+    strict_style: bool,
+) diagnostic.Severity {
+    const base = severityOf(r, profile);
+    if (strict_style and base == .warning and isStyleRule(r.id)) return .err;
+    return base;
+}
+
 /// True when the rule escalates from warning to err under the strict profile.
 pub fn escalatesUnderStrict(rule_id: []const u8) bool {
     const r = findRule(rule_id) orelse return false;
@@ -754,6 +772,7 @@ pub fn isFuse(rule_id: []const u8) bool {
 /// requires a reason, because the finding may be a false positive.
 pub fn isHeuristic(rule_id: []const u8) bool {
     const heuristic = [_][]const u8{
+        "security/eintr-loop",
         "security/no-plain-memset-scrub",
         "zig/no-post-overflow-check",
         "zig/checked-casts",
@@ -769,6 +788,14 @@ pub fn isHeuristic(rule_id: []const u8) bool {
         "zig/crypto-random",
         "zig/secure-zero",
         "zig/timing-safe-eql",
+        "zig/stream-too-long",
+        "zig/dir-not-empty",
+        "zig/atime-optional",
+        "zig/math-sign-type",
+        "zig/memory-map-errors",
+        "zig/clock-error-sets",
+        "zig/component-iterator-infallible",
+        "zig/tar-traversal-sanitize",
     };
     for (heuristic) |id| {
         if (std.mem.eql(u8, id, rule_id)) return true;
@@ -796,7 +823,7 @@ test "severityOf mirrors the registered severity in every profile" {
     }
 }
 
-test "style and naming rules warn by default and fail under strict" {
+test "style rules stay warnings in strict unless strict_style is set" {
     const style_rules = [_][]const u8{
         "style/indent",
         "style/line-length",
@@ -805,6 +832,24 @@ test "style and naming rules warn by default and fail under strict" {
         "style/mandatory-braces",
         "style/brace-placement",
         "style/operator-linebreak",
+    };
+    for (style_rules) |id| {
+        const r = findRule(id) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(diagnostic.Severity.warning, severityOf(r, .default));
+        try std.testing.expectEqual(diagnostic.Severity.warning, severityOf(r, .strict));
+        try std.testing.expectEqual(diagnostic.Severity.warning, severityOf(r, .migration));
+        try std.testing.expect(!escalatesUnderStrict(id));
+        try std.testing.expectEqual(
+            diagnostic.Severity.err,
+            effectiveSeverity(r, .default, true),
+        );
+        try std.testing.expectEqual(
+            diagnostic.Severity.err,
+            effectiveSeverity(r, .strict, true),
+        );
+    }
+
+    const naming_rules = [_][]const u8{
         "c/no-camel-case",
         "c/return-var-name",
         "zig/type-naming",
@@ -816,7 +861,7 @@ test "style and naming rules warn by default and fail under strict" {
         "zig/file-naming",
         "zig/no-raw-identifiers",
     };
-    for (style_rules) |id| {
+    for (naming_rules) |id| {
         const r = findRule(id) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(diagnostic.Severity.warning, severityOf(r, .default));
         try std.testing.expectEqual(diagnostic.Severity.err, severityOf(r, .strict));
@@ -866,6 +911,14 @@ test "off rules stay off until strict promotes them" {
     const cleanup = findRule("zig/allocation-cleanup") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(diagnostic.Severity.off, severityOf(cleanup, .default));
     try std.testing.expectEqual(diagnostic.Severity.note, severityOf(cleanup, .strict));
+}
+
+test "c/bitwise-pow2 stays warning under strict" {
+    const r = findRule("c/bitwise-pow2") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(diagnostic.Severity.warning, severityOf(r, .default));
+    try std.testing.expectEqual(diagnostic.Severity.warning, severityOf(r, .strict));
+    try std.testing.expectEqual(diagnostic.Severity.warning, severityOf(r, .migration));
+    try std.testing.expect(!escalatesUnderStrict("c/bitwise-pow2"));
 }
 
 test "table has no duplicate rule ids" {

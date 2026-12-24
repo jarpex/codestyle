@@ -240,14 +240,18 @@ pub const SarifConfiguration = struct {
 
 /// Build the SARIF rule descriptors from the canonical rule table.
 /// Level comes from the table entry for the active profile.
-pub fn buildSarifRules(allocator: std.mem.Allocator, profile: table.Profile) ![]const SarifRule {
+pub fn buildSarifRules(
+    allocator: std.mem.Allocator,
+    profile: table.Profile,
+    strict_style: bool,
+) ![]const SarifRule {
     const rules = try allocator.alloc(SarifRule, table.rules.len);
     for (table.rules, 0..) |r, i| {
         rules[i] = .{
             .id = r.id,
             .short_description = .{ .text = r.description },
             .default_configuration = .{
-                .level = table.severityOf(r, profile).toSarifLevel(),
+                .level = table.effectiveSeverity(r, profile, strict_style).toSarifLevel(),
             },
         };
     }
@@ -362,6 +366,7 @@ pub fn renderSarifReport(
     out: anytype,
     reports: []const FileReport,
     profile: table.Profile,
+    strict_style: bool,
 ) !void {
     var total_results: usize = 0;
     for (reports) |rep| {
@@ -378,7 +383,7 @@ pub fn renderSarifReport(
 
     const suppressed_entries = [_]SarifSuppression{.{}};
 
-    const sarif_rules = try buildSarifRules(allocator, profile);
+    const sarif_rules = try buildSarifRules(allocator, profile, strict_style);
     defer allocator.free(sarif_rules);
 
     var idx: usize = 0;
@@ -494,7 +499,7 @@ test "sarif reporter serialization" {
             .diagnostics = &diags,
         },
     };
-    try renderSarifReport(std.testing.allocator, &aw.writer, &reports, .default);
+    try renderSarifReport(std.testing.allocator, &aw.writer, &reports, .default, false);
     const json_str = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, json_str, "\"version\": \"2.1.0\"") != null);
     const rule_key = "\"ruleId\": \"style/no-trailing-whitespace\"";
@@ -515,7 +520,7 @@ test "sarif driver emits every table rule with its profile level" {
         },
     };
 
-    try renderSarifReport(std.testing.allocator, &aw.writer, &reports, .default);
+    try renderSarifReport(std.testing.allocator, &aw.writer, &reports, .default, false);
     const json_str = aw.written();
 
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json_str, .{});
@@ -549,11 +554,19 @@ test "sarif driver emits every table rule with its profile level" {
 }
 
 test "sarif rule levels follow the active profile" {
-    const strict_rules = try buildSarifRules(std.testing.allocator, .strict);
+    const strict_rules = try buildSarifRules(std.testing.allocator, .strict, false);
     defer std.testing.allocator.free(strict_rules);
 
     for (table.rules, 0..) |expected, i| {
-        const want = table.severityOf(expected, .strict).toSarifLevel();
+        const want = table.effectiveSeverity(expected, .strict, false).toSarifLevel();
         try std.testing.expectEqualStrings(want, strict_rules[i].default_configuration.level);
+    }
+
+    const strict_style_rules = try buildSarifRules(std.testing.allocator, .strict, true);
+    defer std.testing.allocator.free(strict_style_rules);
+
+    for (table.rules, 0..) |expected, i| {
+        const want = table.effectiveSeverity(expected, .strict, true).toSarifLevel();
+        try std.testing.expectEqualStrings(want, strict_style_rules[i].default_configuration.level);
     }
 }

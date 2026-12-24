@@ -19,6 +19,7 @@ pub const ParsedArgs = struct {
     format: reporter.Format = .clippy,
     no_color: bool = false,
     profile: table.Profile = .default,
+    strict_style: bool = false,
     targets: std.ArrayList([]const u8),
 
     pub fn deinit(self: *ParsedArgs, allocator: std.mem.Allocator) void {
@@ -34,6 +35,7 @@ fn printHelp(io: std.Io) !void {
         "  --format=clippy   Clippy-style human-readable terminal output (default)\n" ++
         "  --format=sarif    Standard SARIF v2.1.0 JSON format\n" ++
         "  --profile=NAME    Rule profile: default, strict, migration (default: default)\n" ++
+        "  --strict-style    Escalate style/* warnings to errors\n" ++
         "  --no-color        Disable ANSI color codes\n" ++
         "  -h, --help        Show this help message\n\n";
     var stdout_buffer: [1024]u8 = undefined;
@@ -83,6 +85,8 @@ pub fn parseArgs(
                 parsed.action = .err;
                 return parsed;
             };
+        } else if (std.mem.eql(u8, arg, "--strict-style")) {
+            parsed.strict_style = true;
         } else if (std.mem.eql(u8, arg, "--no-color")) {
             parsed.no_color = true;
         } else if (std.mem.startsWith(u8, arg, "-")) {
@@ -142,6 +146,7 @@ pub fn main(init: std.process.Init) !u8 {
                 .format = parsed.format,
                 .no_color = parsed.no_color,
                 .profile = parsed.profile,
+                .strict_style = parsed.strict_style,
                 .err_out = &stderr_writer.interface,
             });
             try out.flush();
@@ -151,12 +156,13 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 test "cli parser options" {
-    const args1 = [_][]const u8{ "--format=sarif", "--no-color", "path/to/code" };
+    const args1 = [_][]const u8{ "--format=sarif", "--strict-style", "--no-color", "path/to/code" };
     var p1 = try parseArgs(std.testing.allocator, &args1, false);
     defer p1.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(CliAction.run, p1.action);
     try std.testing.expectEqual(reporter.Format.sarif, p1.format);
+    try std.testing.expect(p1.strict_style);
     try std.testing.expect(p1.no_color);
     try std.testing.expectEqual(@as(usize, 1), p1.targets.items.len);
     try std.testing.expectEqualStrings("path/to/code", p1.targets.items[0]);

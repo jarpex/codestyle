@@ -13,6 +13,7 @@ pub const RunnerOptions = struct {
     format: reporter.Format = .clippy,
     no_color: bool = false,
     profile: table.Profile = .default,
+    strict_style: bool = false,
     /// Root that `.codestyle.json` is read from.
     config_root: []const u8 = ".",
     /// Optional stream for fatal errors; defaults to `out` when null.
@@ -150,6 +151,7 @@ pub fn run(
             .source = source,
             .diagnostics = &diags,
             .profile = options.profile,
+            .strict_style = options.strict_style,
             .text = lang.text,
             .io = io,
             .allow = allowlists,
@@ -215,7 +217,13 @@ pub fn run(
     }
 
     if (options.format == .sarif) {
-        try reporter.renderSarifReport(gpa, out, file_reports.items, options.profile);
+        try reporter.renderSarifReport(
+            gpa,
+            out,
+            file_reports.items,
+            options.profile,
+            options.strict_style,
+        );
         try out.flush();
     }
 

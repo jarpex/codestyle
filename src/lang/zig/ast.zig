@@ -396,11 +396,76 @@ pub fn enclosingFn(tree: *const Tree, index: usize) ?usize {
     return fnAtOffset(tree, target.start);
 }
 
-/// True when `fn_decl` is `main`, `export` or `extern`. Those keep C linkage
-/// names and are exempt from the camelCase rule.
+fn pushSwitchCases(
+    tree: *const Tree,
+    node: std.zig.Ast.Node.Index,
+    stack: *[32]usize,
+    top: *usize,
+) bool {
+    const sw = tree.ast.fullSwitch(node) orelse return false;
+    if (sw.ast.cases.len == 0) return false;
+    for (sw.ast.cases) |case_node| {
+        const sc = tree.ast.fullSwitchCase(case_node) orelse return false;
+        if (top.* >= stack.len) return false;
+        stack[top.*] = @intFromEnum(sc.ast.target_expr);
+        top.* += 1;
+    }
+    return true;
+}
+
+/// True when `proto`'s return type is `type` (including grouped, `if`, and
+/// `switch` expressions whose branches all evaluate to `type`). Error unions
+/// (`!T`) and other expressions return `false`.
+pub fn fnReturnsType(tree: *const Tree, proto: std.zig.Ast.full.FnProto) bool {
+    const ret = proto.ast.return_type.unwrap() orelse return false;
+    const first_tok = tree.ast.firstToken(ret);
+    if (first_tok > 0 and tree.tokens[first_tok - 1].tag == .bang) return false;
+    var stack: [32]usize = undefined;
+    var top: usize = 0;
+    stack[top] = @intFromEnum(ret);
+    top += 1;
+
+    var saw_type = false;
+    while (top > 0) {
+        top -= 1;
+        const idx = stack[top];
+        const node = tree.nodeAt(idx);
+        switch (tree.tag(idx)) {
+            .identifier => {
+                if (!std.mem.eql(u8, tree.nodeText(idx), "type")) return false;
+                saw_type = true;
+            },
+            .grouped_expression => {
+                if (top >= stack.len) return false;
+                const inner = tree.ast.nodeData(node).node_and_token[0];
+                stack[top] = @intFromEnum(inner);
+                top += 1;
+            },
+            .if_simple, .@"if" => {
+                const if_info = tree.ast.fullIf(node) orelse return false;
+                const else_expr = if_info.ast.else_expr.unwrap() orelse return false;
+                if (top + 2 > stack.len) return false;
+                stack[top] = @intFromEnum(if_info.ast.then_expr);
+                top += 1;
+                stack[top] = @intFromEnum(else_expr);
+                top += 1;
+            },
+            .@"switch", .switch_comma => {
+                if (!pushSwitchCases(tree, node, &stack, &top)) return false;
+            },
+            else => return false,
+        }
+    }
+    return saw_type;
+}
+
+/// True when `fn_decl` is `main`, `export`, `extern`, or returns `type`.
+/// Those keep C linkage or TitleCase type-constructor names and are exempt
+/// from the camelCase rule.
 pub fn fnIsExempt(tree: *const Tree, fn_decl: usize) bool {
     const proto = fnProto(tree, fn_decl) orelse return false;
     if (proto.extern_export_inline_token != null) return true;
+    if (fnReturnsType(tree, proto)) return true;
     const name = fnName(tree, fn_decl) orelse return false;
     return std.mem.eql(u8, name, "main");
 }
@@ -520,4 +585,33 @@ test "declaredFnNames collects container-scope functions" {
     try std.testing.expect(names.contains("alpha"));
     try std.testing.expect(names.contains("beta"));
     try std.testing.expect(!names.contains("gamma"));
+}
+
+test "fnReturnsType returns false safely when expression exceeds stack depth" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "pub fn Deep(comptime tag: u8) switch (tag) { ");
+    for (0..40) |k| {
+        const branch = try std.fmt.allocPrint(a, "{d} => type, ", .{k});
+        try src.appendSlice(a, branch);
+    }
+    try src.appendSlice(a, "else => type } { return u32; }\n");
+
+    const src_z = try a.dupeSentinel(u8, src.items, 0);
+    var tree = try Tree.parse(a, src_z, .zig);
+    defer tree.deinit();
+
+    var fn_node: ?usize = null;
+    var i: usize = 0;
+    while (i < tree.nodeCount()) : (i += 1) {
+        if (tree.tag(i) == .fn_decl) {
+            fn_node = i;
+            break;
+        }
+    }
+    const proto = fnProto(&tree, fn_node.?) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!fnReturnsType(&tree, proto));
 }

@@ -21,12 +21,14 @@ void badCaseName(int n) {
 static int32_t trigger_checks(int32_t a, int32_t b) {
 	// c/uninitialized-local
 	int32_t uninit;
+	if (a < 0) {
+		uninit = 10;
+	}
 	// c/declarations-at-top: code before decl below
-	uninit = 10;
 	int32_t decl_late = 5;
 
-	// c/bitwise-pow2: * 4
-	decl_late = decl_late * 4;
+	// c/bitwise-pow2: * 4 on unsigned value
+	decl_late = (int32_t)((uint32_t)decl_late * 4);
 
 	// security/assert-no-side-effects: a++
 	assert(a++ > 0);

@@ -178,16 +178,22 @@ fn findToken(tree: *const Tree, start: usize, end: usize, tag: std.zig.Token.Tag
     return null;
 }
 
-/// `zig/fn-naming`: functions use camelCase, except `main` and functions
-/// with C linkage.
+/// `zig/fn-naming`: functions use `camelCase` by default (matching Zig std),
+/// or `snake_case` when `.codestyle.json` sets `"fn_naming_style": "snake_case"`.
+/// `main`, C-linkage functions, `inline` functions, and type constructors are exempt.
 pub fn fnNaming(ctx: *Context, tree: *const Tree) interface.CheckError!void {
+    const style = ctx.allow.fn_naming_style;
     var i: usize = 0;
     while (i < tree.nodeCount()) : (i += 1) {
         if (tree.tag(i) != .fn_decl) continue;
         if (ast.fnIsExempt(tree, i)) continue;
 
         const name = ast.fnName(tree, i) orelse continue;
-        if (isCamelCase(name)) continue;
+        const ok = switch (style) {
+            .camel_case => isCamelCase(name),
+            .snake_case => isSnakeCase(name),
+        };
+        if (ok) continue;
         if (ctx.allow.allowsFnName(name)) continue;
 
         const name_token = ast.fnProto(tree, i).?.name_token orelse continue;
@@ -196,10 +202,84 @@ pub fn fnNaming(ctx: *Context, tree: *const Tree) interface.CheckError!void {
             "zig/fn-naming",
             tree,
             @intCast(name_token),
-            "Function name does not use camelCase",
-            "Name functions using camelCase (e.g. init, processBuffer)",
+            switch (style) {
+                .camel_case => "Function name does not use camelCase",
+                .snake_case => "Function name does not use snake_case",
+            },
+            switch (style) {
+                .camel_case => "Name functions using camelCase (e.g. init, processBuffer)",
+                .snake_case => "Name functions using snake_case (e.g. init, process_buffer)",
+            },
         );
     }
+}
+
+test "fnNaming supports snake_case via project config" {
+    const src: [:0]const u8 =
+        \\pub fn process_buffer() void {}
+        \\pub fn processBuffer() void {}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src_z = try arena.allocator().dupeSentinel(u8, src, 0);
+    var tree = try Tree.parse(arena.allocator(), src_z, .zig);
+    defer tree.deinit();
+
+    var diags = std.ArrayList(@import("../../../core/diagnostic.zig").Diagnostic).empty;
+    var ctx = Context{
+        .allocator = arena.allocator(),
+        .file_path = "test.zig",
+        .source = src,
+        .diagnostics = &diags,
+        .allow = .{ .fn_naming_style = .snake_case },
+    };
+    try fnNaming(&ctx, &tree);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.items.len);
+    try std.testing.expectEqual(@as(usize, 2), diags.items[0].span.start_line);
+}
+
+test "fnNaming exempts type constructors" {
+    const src: [:0]const u8 =
+        \\pub fn MyList(comptime t: type) type {
+        \\    return struct { item: t };
+        \\}
+        \\pub fn GroupedType(comptime t: type) (type) {
+        \\    return struct { item: t };
+        \\}
+        \\pub fn IfType(comptime flag: bool) if (flag) type else type {
+        \\    return if (flag) u32 else u64;
+        \\}
+        \\pub fn SwitchType(comptime tag: u8) switch (tag) { 0 => type, else => type } {
+        \\    return switch (tag) { 0 => u32, else => u64 };
+        \\}
+        \\pub fn BadFallible() !u32 {
+        \\    return 1;
+        \\}
+        \\pub fn BadErrorType() !type {
+        \\    return u32;
+        \\}
+        \\pub fn bad_fn() void {}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src_z = try arena.allocator().dupeSentinel(u8, src, 0);
+    var tree = try Tree.parse(arena.allocator(), src_z, .zig);
+    defer tree.deinit();
+
+    var diags = std.ArrayList(@import("../../../core/diagnostic.zig").Diagnostic).empty;
+    var ctx = Context{
+        .allocator = arena.allocator(),
+        .file_path = "test.zig",
+        .source = src,
+        .diagnostics = &diags,
+    };
+    try fnNaming(&ctx, &tree);
+
+    try std.testing.expectEqual(@as(usize, 3), diags.items.len);
+    try std.testing.expectEqual(@as(usize, 13), diags.items[0].span.start_line);
+    try std.testing.expectEqual(@as(usize, 16), diags.items[1].span.start_line);
+    try std.testing.expectEqual(@as(usize, 19), diags.items[2].span.start_line);
 }
 
 /// `zig/var-naming`: locals, parameters, fields and error captures use
@@ -427,6 +507,7 @@ fn aliasMatchesImport(ctx: *const Context, alias: []const u8, import_path: []con
 fn isTitleCaseStem(alias: []const u8, stem: []const u8) bool {
     if (!isSnakeCase(stem)) return false;
 
+    // codestyle:ignore zig/no-undefined-struct reason=only written prefix 0..len is read
     var title_buf: [256]u8 = undefined;
     if (stem.len > title_buf.len) return false;
     var len: usize = 0;

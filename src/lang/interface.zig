@@ -14,6 +14,7 @@ pub const Context = struct {
     source: []const u8,
     diagnostics: *std.ArrayList(diagnostic.Diagnostic),
     profile: table.Profile = .default,
+    strict_style: bool = false,
     suppressions: *const suppression.Map = &empty_suppressions,
     text: text_rules.Options = .{},
     /// Set by the runner. Rules that resolve a sibling file, such as the
@@ -38,10 +39,12 @@ pub const Context = struct {
     ) CheckError!void {
         const rule = table.findRule(rule_id) orelse return error.UnregisteredRule;
 
-        const severity = table.severityOf(rule, self.profile);
+        const severity = table.effectiveSeverity(rule, self.profile, self.strict_style);
         if (severity == .off) return;
 
-        if (self.suppressions.isSuppressed(rule_id, span.start_line)) {
+        const unsuppressible = table.isFuse(rule_id) or
+            std.mem.startsWith(u8, rule_id, "codestyle/");
+        if (!unsuppressible and self.suppressions.isSuppressed(rule_id, span.start_line)) {
             try self.diagnostics.append(self.allocator, .{
                 .rule_id = rule_id,
                 .severity = severity,
@@ -182,4 +185,41 @@ test "an off rule reports nothing" {
     }, "Allocation statement lacks a paired deallocation", null);
 
     try std.testing.expectEqual(@as(usize, 0), diags.items.len);
+}
+
+test "fuses and codestyle meta-rules ignore suppression maps" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var map = suppression.Map{};
+    try map.entries.append(a, .{ .rule_id = "zig/syntax-error", .kind = .file, .line = 0 });
+    try map.entries.append(a, .{
+        .rule_id = "codestyle/invalid-suppression-id",
+        .kind = .file,
+        .line = 0,
+    });
+
+    var diags = std.ArrayList(diagnostic.Diagnostic).empty;
+    var ctx = Context{
+        .allocator = a,
+        .file_path = "test.zig",
+        .source = "const x = ;\n",
+        .diagnostics = &diags,
+        .suppressions = &map,
+    };
+    const span = diagnostic.Span{
+        .start_byte = 0,
+        .end_byte = 1,
+        .start_line = 1,
+        .start_col = 1,
+        .end_line = 1,
+        .end_col = 2,
+    };
+    try ctx.report("zig/syntax-error", span, "Syntax error", null);
+    try ctx.report("codestyle/invalid-suppression-id", span, "Invalid suppression", null);
+
+    try std.testing.expectEqual(@as(usize, 2), diags.items.len);
+    try std.testing.expect(!diags.items[0].suppressed);
+    try std.testing.expect(!diags.items[1].suppressed);
 }

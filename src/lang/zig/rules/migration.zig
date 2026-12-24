@@ -624,3 +624,36 @@ test "symbol containment finds dotted names" {
     // A longer sibling name is not a match.
     try std.testing.expect(!containsSymbol("std.fs.paths", "fs.path"));
 }
+
+test "migration rules ignore comments and string literals" {
+    const src: [:0]const u8 =
+        \\/// Mentions error.FileTooBig, std.time, fs.cwd, and GeneralPurposeAllocator.
+        \\// ArrayList.init(allocator) readFileAlloc(allocator, p) errdefer |err| a ** b b.args
+        \\pub const doc = "error.FileTooBig std.time fs.cwd GeneralPurposeAllocator";
+        \\pub const multi =
+        \\    \\error.FileTooBig
+        \\    \\std.time.milliTimestamp()
+        \\    \\fs.cwd()
+        \\    \\tar.extract()
+        \\;
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tree = try Tree.parse(arena.allocator(), src, .zig);
+    defer tree.deinit();
+
+    var diags = std.ArrayList(@import("../../../core/diagnostic.zig").Diagnostic).empty;
+    var ctx = Context{
+        .allocator = arena.allocator(),
+        .file_path = "build.zig",
+        .source = src,
+        .diagnostics = &diags,
+        .profile = .migration,
+    };
+    try run(&ctx, &tree);
+    try readFileAllocOrder(&ctx, &tree);
+    try wave2(&ctx, &tree);
+    try wave017(&ctx, &tree);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.items.len);
+}

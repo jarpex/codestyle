@@ -207,6 +207,45 @@ fn takeMarker(marker: []const u8, text: []const u8) ?[]const u8 {
     return rest;
 }
 
+fn isBlankChar(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+fn hasNonEmptyReason(raw_after_eq: []const u8) bool {
+    var reason = std.mem.trim(u8, raw_after_eq, " \t\r\n");
+    if (reason.len >= 2 and
+        ((reason[0] == '"' and reason[reason.len - 1] == '"') or
+            (reason[0] == '\'' and reason[reason.len - 1] == '\'')))
+    {
+        reason = std.mem.trim(u8, reason[1 .. reason.len - 1], " \t\r\n");
+    }
+
+    var i: usize = 0;
+    while (i < reason.len) : (i += 1) {
+        if (isBlankChar(reason[i])) continue;
+        if (reason[i] == '\\' and i + 1 < reason.len) {
+            const next = reason[i + 1];
+            if (next == 't' or next == 'r' or next == 'n' or
+                next == ' ' or next == '"' or next == '\'')
+            {
+                i += 1;
+                continue;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn hasEntry(map: *const Map, rule_id: []const u8, kind: Kind, target_line: usize) bool {
+    for (map.entries.items) |entry| {
+        if (!std.mem.eql(u8, entry.rule_id, rule_id)) continue;
+        if (entry.kind == .file) return true;
+        if (entry.kind == kind and entry.line == target_line) return true;
+    }
+    return false;
+}
+
 fn addEntries(
     allocator: std.mem.Allocator,
     map: *Map,
@@ -216,23 +255,35 @@ fn addEntries(
     rejected: *std.ArrayList(Rejected),
     line_no: usize,
 ) interface.CheckError!void {
-    var text = std.mem.trim(u8, args, " \t");
+    var text = std.mem.trim(u8, args, " \t\r\n");
     var has_reason = false;
+    var multiple_reasons = false;
     if (std.mem.indexOf(u8, text, "reason=")) |idx| {
-        has_reason = text[idx + "reason=".len ..].len > 0;
-        text = std.mem.trimEnd(u8, text[0..idx], " \t");
+        const after = text[idx + "reason=".len ..];
+        if (std.mem.indexOf(u8, after, "reason=") != null) {
+            multiple_reasons = true;
+        } else {
+            has_reason = hasNonEmptyReason(after);
+        }
+        text = std.mem.trimEnd(u8, text[0..idx], " \t\r\n");
+    }
+    if (multiple_reasons) {
+        try rejected.append(allocator, .{ .line = line_no, .reason = .heuristic_without_reason });
+        return;
     }
 
+    var saw_id = false;
     var it = std.mem.splitScalar(u8, text, ',');
     while (it.next()) |item| {
         const id = std.mem.trim(u8, item, " \t");
         if (id.len == 0) continue;
+        saw_id = true;
 
         if (table.findRule(id) == null) {
             try rejected.append(allocator, .{ .line = line_no, .reason = .unknown_rule_id });
             continue;
         }
-        if (table.isFuse(id)) {
+        if (table.isFuse(id) or std.mem.startsWith(u8, id, "codestyle/")) {
             try rejected.append(allocator, .{ .line = line_no, .reason = .fuse_not_suppressible });
             continue;
         }
@@ -241,7 +292,11 @@ fn addEntries(
             try rejected.append(allocator, entry);
             continue;
         }
+        if (hasEntry(map, id, kind, target_line)) continue;
         try map.entries.append(allocator, .{ .rule_id = id, .kind = kind, .line = target_line });
+    }
+    if (!saw_id) {
+        try rejected.append(allocator, .{ .line = line_no, .reason = .unknown_rule_id });
     }
 }
 
@@ -372,6 +427,175 @@ test "fuses cannot be suppressed" {
 
     try std.testing.expect(!r.map.isSuppressed("zig/invalid-nul-byte", 1));
     try std.testing.expectEqual(Reason.fuse_not_suppressible, r.rejected.items[0].reason);
+}
+
+test "codestyle meta-rules cannot be suppressed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src =
+        "//! codestyle:ignore-file codestyle/invalid-suppression-id\n" ++
+        "//! codestyle:ignore-file codestyle/missing-suppression-reason\n" ++
+        "//! codestyle:ignore-file codestyle/misplaced-file-suppression\n";
+    var r = try parseTest(a, src, .{});
+    defer r.map.deinit(a);
+    defer r.rejected.deinit(a);
+
+    try std.testing.expectEqual(@as(usize, 0), r.map.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 3), r.rejected.items.len);
+    for (r.rejected.items) |rej| {
+        try std.testing.expectEqual(Reason.fuse_not_suppressible, rej.reason);
+    }
+}
+
+test "empty suppression directives are rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cases = [_][]const u8{
+        "//! codestyle:ignore-file\n",
+        "// codestyle:ignore\nconst x = 1;\n",
+        "// codestyle:ignore   \nconst x = 1;\n",
+        "// codestyle:ignore reason=missing id\nconst x = 1;\n",
+    };
+    for (cases) |src| {
+        var r = try parseTest(a, src, .{});
+        defer r.map.deinit(a);
+        defer r.rejected.deinit(a);
+
+        try std.testing.expectEqual(@as(usize, 0), r.map.entries.items.len);
+        try std.testing.expectEqual(@as(usize, 1), r.rejected.items.len);
+        try std.testing.expectEqual(Reason.unknown_rule_id, r.rejected.items[0].reason);
+    }
+}
+
+test "wave2 migration heuristic rules require reason" {
+    const wave2_rules = [_][]const u8{
+        "zig/stream-too-long",
+        "zig/dir-not-empty",
+        "zig/atime-optional",
+        "zig/math-sign-type",
+        "zig/memory-map-errors",
+        "zig/clock-error-sets",
+        "zig/component-iterator-infallible",
+        "zig/tar-traversal-sanitize",
+    };
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for (wave2_rules) |id| {
+        const bare_src = try std.fmt.allocPrint(
+            a,
+            "// codestyle:ignore {s}\nconst x = 1;\n",
+            .{id},
+        );
+        const bare = try parseTest(a, bare_src, .{});
+        try std.testing.expectEqual(@as(usize, 0), bare.map.entries.items.len);
+        try std.testing.expectEqual(@as(usize, 1), bare.rejected.items.len);
+        try std.testing.expectEqual(Reason.heuristic_without_reason, bare.rejected.items[0].reason);
+
+        const ok_src = try std.fmt.allocPrint(
+            a,
+            "// codestyle:ignore {s} reason=verified 0.16+ contract\nconst x = 1;\n",
+            .{id},
+        );
+        const ok = try parseTest(a, ok_src, .{});
+        try std.testing.expectEqual(@as(usize, 0), ok.rejected.items.len);
+        try std.testing.expect(ok.map.isSuppressed(id, 2));
+    }
+}
+
+test "stress: empty quoted reasons, duplicate ids, and malformed directives" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const empty_reasons = [_][]const u8{
+        "// codestyle:ignore zig/checked-casts reason=\nconst x = 1;\n",
+        "// codestyle:ignore zig/checked-casts reason=   \t \nconst x = 1;\n",
+        "// codestyle:ignore zig/checked-casts reason=\"\"\nconst x = 1;\n",
+        "// codestyle:ignore zig/checked-casts reason=\"   \"\nconst x = 1;\n",
+        "// codestyle:ignore zig/checked-casts reason=''\nconst x = 1;\n",
+        "// codestyle:ignore zig/checked-casts reason=' \t '\nconst x = 1;\n",
+    };
+    for (empty_reasons) |src| {
+        const r = try parseTest(a, src, .{});
+        try std.testing.expectEqual(@as(usize, 0), r.map.entries.items.len);
+        try std.testing.expectEqual(@as(usize, 1), r.rejected.items.len);
+        try std.testing.expectEqual(Reason.heuristic_without_reason, r.rejected.items[0].reason);
+    }
+
+    const valid_quoted =
+        "// codestyle:ignore zig/checked-casts reason=\"bounds verified\"\nconst x = 1;\n";
+    const ok = try parseTest(a, valid_quoted, .{});
+    try std.testing.expectEqual(@as(usize, 0), ok.rejected.items.len);
+    try std.testing.expect(ok.map.isSuppressed("zig/checked-casts", 2));
+
+    const dup_src = "// codestyle:ignore zig/fn-naming, zig/fn-naming\nfn f() void {}\n";
+    const dup = try parseTest(a, dup_src, .{});
+    try std.testing.expectEqual(@as(usize, 0), dup.rejected.items.len);
+    try std.testing.expectEqual(@as(usize, 1), dup.map.entries.items.len);
+
+    const malformed = [_][]const u8{
+        "// codestyle:ignore , ,\nconst x = 1;\n",
+        "// codestyle:ignore , , reason=text\nconst x = 1;\n",
+    };
+    for (malformed) |src| {
+        const r = try parseTest(a, src, .{});
+        try std.testing.expectEqual(@as(usize, 0), r.map.entries.items.len);
+        try std.testing.expectEqual(@as(usize, 1), r.rejected.items.len);
+        try std.testing.expectEqual(Reason.unknown_rule_id, r.rejected.items[0].reason);
+    }
+
+    const mixed_src =
+        "// codestyle:ignore zig/fn-naming, , zig/no-such-rule\nfn f() void {}\n";
+    const mixed = try parseTest(a, mixed_src, .{});
+    try std.testing.expectEqual(@as(usize, 1), mixed.map.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), mixed.rejected.items.len);
+    try std.testing.expectEqual(Reason.unknown_rule_id, mixed.rejected.items[0].reason);
+}
+
+test "stress: escaped empty reasons, multiple reason=, and line vs file duplicates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const escaped_empty = [_][]const u8{
+        "// codestyle:ignore zig/checked-casts reason=\"\\\"\"\nconst x = 1;\n",
+        "// codestyle:ignore zig/checked-casts reason=\"\\t\\r\\n\"\nconst x = 1;\n",
+        "// codestyle:ignore zig/checked-casts reason='\\t\\n'\nconst x = 1;\n",
+        "// codestyle:ignore zig/checked-casts reason=\"a\" reason=\"b\"\nconst x = 1;\n",
+        "// codestyle:ignore zig/checked-casts reason= reason=real\nconst x = 1;\n",
+    };
+    for (escaped_empty) |src| {
+        const r = try parseTest(a, src, .{});
+        try std.testing.expectEqual(@as(usize, 0), r.map.entries.items.len);
+        try std.testing.expectEqual(@as(usize, 1), r.rejected.items.len);
+        try std.testing.expectEqual(Reason.heuristic_without_reason, r.rejected.items[0].reason);
+    }
+
+    const file_and_line =
+        "//! codestyle:ignore-file zig/fn-naming\n" ++
+        "// codestyle:ignore zig/fn-naming\n" ++
+        "fn f() void {}\n";
+    const dedup = try parseTest(a, file_and_line, .{});
+    try std.testing.expectEqual(@as(usize, 0), dedup.rejected.items.len);
+    try std.testing.expectEqual(@as(usize, 1), dedup.map.entries.items.len);
+    try std.testing.expect(dedup.map.isSuppressed("zig/fn-naming", 3));
+
+    const valid_escaped = [_][]const u8{
+        "// codestyle:ignore zig/checked-casts reason=\"ok \\\"note\\\"\"\nconst x = 1;\n",
+        "// codestyle:ignore zig/checked-casts reason='ok \\'note\\''\nconst x = 1;\n",
+    };
+    for (valid_escaped) |src| {
+        const r = try parseTest(a, src, .{});
+        try std.testing.expectEqual(@as(usize, 0), r.rejected.items.len);
+        try std.testing.expect(r.map.isSuppressed("zig/checked-casts", 2));
+    }
 }
 
 test "escaped quotes in string, C trailing block directive, and file heuristic reason" {

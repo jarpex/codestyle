@@ -612,17 +612,49 @@ fn firstIdentifier(tree: *const Tree, from: usize, to: usize) ?usize {
     return null;
 }
 
-/// True when the same function writes into the value: `&name` handed to a
-/// callee, `name[i] =`, `name.field =` or a plain reassignment. An immediate
-/// initialising write is what the canon permits.
-fn isFilledByCode(tree: *const Tree, offset: usize, name: []const u8) bool {
-    const fn_decl = ast.fnAtOffset(tree, tree.tokens[offset].start) orelse return false;
-    const bounds = ast.fnBytes(tree, fn_decl);
+const ScopeBounds = struct { start: usize, end: usize };
 
+fn enclosingScopeBounds(tree: *const Tree, token_index: usize) ?ScopeBounds {
+    const offset = tree.tokens[token_index].start;
+    if (ast.fnAtOffset(tree, offset)) |fn_decl| {
+        const b = ast.fnBytes(tree, fn_decl);
+        return .{ .start = b.start, .end = b.end };
+    }
+    var best: ?ScopeBounds = null;
     var i: usize = 0;
-    while (i + 1 < tree.tokens.len) : (i += 1) {
+    while (i < tree.nodeCount()) : (i += 1) {
+        if (tree.tag(i) != .test_decl) continue;
+        const b = tree.nodeBytes(i);
+        if (b.start > offset or b.end < offset) continue;
+        if (best == null or b.start >= best.?.start) {
+            best = .{ .start = b.start, .end = b.end };
+        }
+    }
+    return best;
+}
+
+/// True when the same block of the enclosing function or test writes into the
+/// value unconditionally (`rel_depth == 0`): `&name` handed to a callee,
+/// `name[i] =`, `name.field =` or a plain reassignment. Writes buried inside
+/// nested branches such as `if (cond) { fill(&name); }` do not count.
+fn isFilledByCode(tree: *const Tree, offset: usize, name: []const u8) bool {
+    const bounds = enclosingScopeBounds(tree, offset) orelse return false;
+
+    var rel_depth: usize = 0;
+    var i = offset + 1;
+    while (i < tree.tokens.len) : (i += 1) {
         const t = tree.tokens[i];
-        if (t.start < bounds.start or t.end > bounds.end) continue;
+        if (t.end > bounds.end) break;
+        if (t.tag == .l_brace) {
+            rel_depth += 1;
+            continue;
+        }
+        if (t.tag == .r_brace) {
+            if (rel_depth == 0) break;
+            rel_depth -= 1;
+            continue;
+        }
+        if (rel_depth != 0) continue;
         if (!std.mem.eql(u8, tree.tokenText(i), name)) continue;
         if (isStoreTarget(tree, i)) return true;
         if (i > 0 and tree.tokens[i - 1].tag == .ampersand) return true;
@@ -728,4 +760,76 @@ fn argumentHasArithmetic(tree: *const Tree, start: usize, end: usize) bool {
         }
     }
     return false;
+}
+
+test "noUndefinedStruct allows out-params in test blocks and flags forgotten values" {
+    const src: [:0]const u8 =
+        \\fn fill(buf: []u8) void {
+        \\    buf[0] = 1;
+        \\}
+        \\fn badFn() u32 {
+        \\    const x: u32 = undefined;
+        \\    return x;
+        \\}
+        \\test "buffer passed by pointer is allowed" {
+        \\    var out: [32]u8 = undefined;
+        \\    fill(&out);
+        \\}
+        \\test "forgotten undefined is reported" {
+        \\    const y: u32 = undefined;
+        \\    _ = y;
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src_z = try arena.allocator().dupeSentinel(u8, src, 0);
+    var tree = try Tree.parse(arena.allocator(), src_z, .zig);
+    defer tree.deinit();
+
+    var diags = std.ArrayList(@import("../../../core/diagnostic.zig").Diagnostic).empty;
+    var ctx = Context{
+        .allocator = arena.allocator(),
+        .file_path = "test.zig",
+        .source = src,
+        .diagnostics = &diags,
+        .profile = .strict,
+    };
+    try noUndefinedStruct(&ctx, &tree);
+
+    try std.testing.expectEqual(@as(usize, 2), diags.items.len);
+    try std.testing.expectEqual(@as(usize, 5), diags.items[0].span.start_line);
+    try std.testing.expectEqual(@as(usize, 13), diags.items[1].span.start_line);
+}
+
+test "noUndefinedStruct flags conditional &x fill inside test if branch" {
+    const src: [:0]const u8 =
+        \\fn fill(buf: []u8) void {
+        \\    buf[0] = 1;
+        \\}
+        \\test "conditional fill leaves buffer uninitialized" {
+        \\    const cond = false;
+        \\    var out: [32]u8 = undefined;
+        \\    if (cond) {
+        \\        fill(&out);
+        \\    }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const src_z = try arena.allocator().dupeSentinel(u8, src, 0);
+    var tree = try Tree.parse(arena.allocator(), src_z, .zig);
+    defer tree.deinit();
+
+    var diags = std.ArrayList(@import("../../../core/diagnostic.zig").Diagnostic).empty;
+    var ctx = Context{
+        .allocator = arena.allocator(),
+        .file_path = "test.zig",
+        .source = src,
+        .diagnostics = &diags,
+        .profile = .strict,
+    };
+    try noUndefinedStruct(&ctx, &tree);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.items.len);
+    try std.testing.expectEqual(@as(usize, 6), diags.items[0].span.start_line);
 }

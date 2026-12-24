@@ -12,6 +12,7 @@ pub const ast_rules = @import("ast_rules.zig");
 // Embedded so registry tests never depend on the process working directory.
 const raw_rules_embedded = @embedFile("raw_rules.zig");
 const ast_rules_embedded = @embedFile("ast_rules.zig");
+const index_embedded = @embedFile("index.zig");
 
 fn getGrammar() ?*const ts.c.TSLanguage {
     return ts.tree_sitter_c();
@@ -108,7 +109,7 @@ fn isRuleId(candidate: []const u8) bool {
     const split = slash orelse return false;
     if (split == 0 or split + 1 == candidate.len) return false;
     const family = candidate[0..split];
-    const known = [_][]const u8{ "c", "style", "security", "complexity" };
+    const known = [_][]const u8{ "c", "style", "security", "complexity", "codestyle" };
     for (known) |k| {
         if (std.mem.eql(u8, family, k)) return true;
     }
@@ -142,6 +143,7 @@ test "every rule id in the C rule sources is registered" {
 
     try collectSourceRuleIds(std.testing.allocator, raw_rules_embedded, &ids);
     try collectSourceRuleIds(std.testing.allocator, ast_rules_embedded, &ids);
+    try collectSourceRuleIds(std.testing.allocator, index_embedded, &ids);
 
     try std.testing.expect(ids.items.len > 0);
     for (ids.items) |id| {
@@ -151,6 +153,12 @@ test "every rule id in the C rule sources is registered" {
                 .{id},
             );
             return error.UnregisteredRuleId;
+        }
+    }
+
+    for (table.rules, 0..) |r, i| {
+        for (table.rules[i + 1 ..]) |other| {
+            if (std.mem.eql(u8, r.id, other.id)) return error.DuplicateRuleId;
         }
     }
 }

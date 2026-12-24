@@ -13,13 +13,19 @@ fn isLower(c: u8) bool {
 }
 
 fn isCamelCase(name: []const u8) bool {
-    var has_lower = false;
-    var has_upper = false;
+    var seg_lower = false;
+    var seg_upper = false;
     for (name) |c| {
-        if (isLower(c)) has_lower = true;
-        if (isUpper(c)) has_upper = true;
+        if (c == '_') {
+            seg_lower = false;
+            seg_upper = false;
+            continue;
+        }
+        if (isLower(c)) seg_lower = true;
+        if (isUpper(c)) seg_upper = true;
+        if (seg_lower and seg_upper) return true;
     }
-    return has_lower and has_upper;
+    return false;
 }
 
 fn isUpperMacro(name: []const u8) bool {
@@ -514,13 +520,100 @@ fn reportUninitialised(ctx: *Context, node: ts.c.TSNode) interface.CheckError!vo
         "c/uninitialized-local",
         ts.getNodeSpan(node),
         "Local variable declared at function top must be explicitly initialized",
-        "Initialize the variable to a safe default (0, -1, NULL, or {0}) for " ++
-            "deterministic cleanup",
+        "Initialize the variable before first read, or assign it " ++
+            "unconditionally before any branch or 'goto cleanup'",
     );
 }
 
-/// `c/uninitialized-local`: a top-of-body declaration without a value.
-fn checkDeclaratorInitialised(ctx: *Context, stmt: ts.c.TSNode) interface.CheckError!void {
+fn isUsedAfterDecl(
+    body: ts.c.TSNode,
+    start_idx: u32,
+    source: []const u8,
+    name: []const u8,
+) bool {
+    const count = ts.namedChildCount(body);
+    var i = start_idx;
+    while (i < count) : (i += 1) {
+        const stmt = ts.namedChild(body, i);
+        if (ts.isNull(stmt)) continue;
+        if (isType(ts.getNodeType(stmt), "comment")) continue;
+        if (subtreeHasIdent(stmt, source, name)) return true;
+    }
+    return false;
+}
+
+fn isControlFlowStmt(ntype: []const u8) bool {
+    return isType(ntype, "if_statement") or isType(ntype, "for_statement") or
+        isType(ntype, "while_statement") or isType(ntype, "do_statement") or
+        isType(ntype, "switch_statement") or isType(ntype, "goto_statement") or
+        isType(ntype, "labeled_statement") or isType(ntype, "return_statement") or
+        isType(ntype, "compound_statement");
+}
+
+fn isUsedInSameDeclAfter(
+    stmt: ts.c.TSNode,
+    start_child: u32,
+    source: []const u8,
+    name: []const u8,
+) bool {
+    const count = ts.childCount(stmt);
+    var i = start_child;
+    while (i < count) : (i += 1) {
+        const ch = ts.child(stmt, i);
+        if (ts.isNull(ch)) continue;
+        if (subtreeHasIdent(ch, source, name)) return true;
+    }
+    return false;
+}
+
+fn isDirectAssignTo(stmt: ts.c.TSNode, source: []const u8, name: []const u8) bool {
+    if (!isType(ts.getNodeType(stmt), "expression_statement")) return false;
+    if (ts.namedChildCount(stmt) != 1) return false;
+    const expr = ts.namedChild(stmt, 0);
+    if (!isType(ts.getNodeType(expr), "assignment_expression")) return false;
+
+    const op = ts.childByField(expr, "operator");
+    const left = ts.childByField(expr, "left");
+    const right = ts.childByField(expr, "right");
+    if (ts.isNull(op) or ts.isNull(left) or ts.isNull(right)) return false;
+
+    return std.mem.eql(u8, ts.getNodeText(op, source), "=") and
+        isType(ts.getNodeType(left), "identifier") and
+        std.mem.eql(u8, ts.getNodeText(left, source), name) and
+        !subtreeHasIdent(right, source, name);
+}
+
+/// True when `name` is unconditionally overwritten by `name = expr;` (where
+/// `expr` does not read `name`) before any control-flow boundary or read.
+fn isAssignedBeforeRead(
+    body: ts.c.TSNode,
+    start_idx: u32,
+    source: []const u8,
+    name: []const u8,
+) bool {
+    const count = ts.namedChildCount(body);
+    var i = start_idx;
+    while (i < count) : (i += 1) {
+        const stmt = ts.namedChild(body, i);
+        if (ts.isNull(stmt)) continue;
+
+        const st = ts.getNodeType(stmt);
+        if (isType(st, "comment") or isType(st, "type_definition")) continue;
+        if (isControlFlowStmt(st)) return false;
+        if (isDirectAssignTo(stmt, source, name)) return true;
+        if (subtreeHasIdent(stmt, source, name)) return false;
+    }
+    return false;
+}
+
+/// `c/uninitialized-local`: a top-of-body declaration without a value that is
+/// used later and is not unconditionally assigned before first read or branch.
+fn checkDeclaratorInitialised(
+    ctx: *Context,
+    body: ts.c.TSNode,
+    stmt: ts.c.TSNode,
+    stmt_idx: u32,
+) interface.CheckError!void {
     var di: u32 = 0;
     const count = ts.childCount(stmt);
     while (di < count) : (di += 1) {
@@ -528,13 +621,21 @@ fn checkDeclaratorInitialised(ctx: *Context, stmt: ts.c.TSNode) interface.CheckE
         if (ts.isNull(dchild)) continue;
 
         const dt = ts.getNodeType(dchild);
-        if (isType(dt, "init_declarator")) {
-            if (ts.isNull(ts.childByField(dchild, "value"))) try reportUninitialised(ctx, dchild);
+        const needs_check = (isType(dt, "init_declarator") and
+            ts.isNull(ts.childByField(dchild, "value"))) or
+            isType(dt, "identifier") or isType(dt, "pointer_declarator");
+        if (!needs_check) continue;
+
+        const name = declaratorName(dchild, ctx.source);
+        if (name.len == 0) continue;
+        if (isUsedInSameDeclAfter(stmt, di + 1, ctx.source, name)) {
+            try reportUninitialised(ctx, dchild);
             continue;
         }
-        if (isType(dt, "identifier") or isType(dt, "pointer_declarator")) {
-            try reportUninitialised(ctx, dchild);
-        }
+        if (!isUsedAfterDecl(body, stmt_idx + 1, ctx.source, name)) continue;
+        if (isAssignedBeforeRead(body, stmt_idx + 1, ctx.source, name)) continue;
+
+        try reportUninitialised(ctx, dchild);
     }
 }
 
@@ -559,11 +660,10 @@ fn checkStatementsAtTop(ctx: *Context, body: ts.c.TSNode) interface.CheckError!v
                 "c/declarations-at-top",
                 ts.getNodeSpan(stmt),
                 "Local variable must be declared at the very top of the function body",
-                "Move this declaration to the top of the function and initialize " ++
-                    "it to a safe default",
+                "Move this declaration to the top of the function",
             );
         }
-        try checkDeclaratorInitialised(ctx, stmt);
+        try checkDeclaratorInitialised(ctx, body, stmt, ci);
     }
 }
 
@@ -720,8 +820,7 @@ fn checkDeclarationIsAtTop(ctx: *Context, node: ts.c.TSNode) interface.CheckErro
         "c/declarations-at-top",
         ts.getNodeSpan(node),
         "Local variable must be declared at the very top of the function body",
-        "Move this declaration to the top of the function and initialize it to " ++
-            "a safe default",
+        "Move this declaration to the top of the function",
     );
 }
 
@@ -825,7 +924,135 @@ fn checkNestingDepth(ctx: *Context, node: ts.c.TSNode, depth: usize) interface.C
     );
 }
 
-fn checkBitwisePow2(ctx: *Context, node: ts.c.TSNode) interface.CheckError!void {
+/// Only unsigned types whose conversion rank is at least `int` (32-bit or
+/// wider on standard targets). Narrower types like `uint8_t`, `uint16_t`,
+/// `unsigned char`, and `unsigned short` undergo C99 integer promotion to
+/// signed `int` before `*` or `/`.
+fn isUnsignedTypeName(name: []const u8) bool {
+    const names = [_][]const u8{
+        "size_t",         "uint32_t",       "uint64_t",      "uintptr_t",
+        "uintmax_t",      "uint_fast32_t",  "uint_fast64_t", "uint_least32_t",
+        "uint_least64_t",
+    };
+    for (names) |u| {
+        if (std.mem.eql(u8, name, u)) return true;
+    }
+    return false;
+}
+
+fn isUnsignedTypeNode(type_node: ts.c.TSNode, source: []const u8) bool {
+    var cur = type_node;
+    while (true) {
+        const nt = ts.getNodeType(cur);
+        if (isType(nt, "type_identifier") or isType(nt, "primitive_type")) {
+            return isUnsignedTypeName(ts.getNodeText(cur, source));
+        }
+        if (isType(nt, "sized_type_specifier")) {
+            const txt = ts.getNodeText(cur, source);
+            return std.mem.indexOf(u8, txt, "unsigned") != null and
+                std.mem.indexOf(u8, txt, "char") == null and
+                std.mem.indexOf(u8, txt, "short") == null;
+        }
+        if (isType(nt, "type_descriptor")) {
+            const inner = ts.childByField(cur, "type");
+            if (ts.isNull(inner)) return false;
+            const decl = ts.childByField(cur, "declarator");
+            if (!ts.isNull(decl)) return false;
+            cur = inner;
+            continue;
+        }
+        return false;
+    }
+}
+
+fn isScalarIdentDecl(node: ts.c.TSNode, source: []const u8, wanted: []const u8) bool {
+    var inner = node;
+    if (isType(ts.getNodeType(inner), "init_declarator")) {
+        inner = ts.childByField(inner, "declarator");
+        if (ts.isNull(inner)) return false;
+    }
+    if (!isType(ts.getNodeType(inner), "identifier")) return false;
+    return std.mem.eql(u8, ts.getNodeText(inner, source), wanted);
+}
+
+fn declMatchesScalar(node: ts.c.TSNode, source: []const u8, wanted: []const u8) bool {
+    const nt = ts.getNodeType(node);
+    if (isType(nt, "parameter_declaration")) {
+        const decl = ts.childByField(node, "declarator");
+        if (ts.isNull(decl)) return false;
+        return isScalarIdentDecl(decl, source, wanted);
+    }
+    if (isType(nt, "declaration")) {
+        var i: u32 = 0;
+        const count = ts.namedChildCount(node);
+        while (i < count) : (i += 1) {
+            const ch = ts.namedChild(node, i);
+            if (ts.isNull(ch)) continue;
+            if (isScalarIdentDecl(ch, source, wanted)) return true;
+        }
+    }
+    return false;
+}
+
+fn isUnsignedLocalOrParam(
+    fn_node: ts.c.TSNode,
+    source: []const u8,
+    ident: []const u8,
+) bool {
+    var cursor = ts.c.ts_tree_cursor_new(fn_node);
+    defer ts.c.ts_tree_cursor_delete(&cursor);
+
+    while (true) {
+        const node = ts.c.ts_tree_cursor_current_node(&cursor);
+        const nt = ts.getNodeType(node);
+        if ((isType(nt, "parameter_declaration") or isType(nt, "declaration")) and
+            declMatchesScalar(node, source, ident))
+        {
+            const type_node = ts.childByField(node, "type");
+            if (ts.isNull(type_node)) return false;
+            return isUnsignedTypeNode(type_node, source);
+        }
+        if (ts.c.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.c.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.c.ts_tree_cursor_goto_parent(&cursor)) return false;
+        }
+    }
+}
+
+fn isUnsignedOperand(
+    node: ts.c.TSNode,
+    source: []const u8,
+    fn_node: ?ts.c.TSNode,
+) bool {
+    var cur = node;
+    while (isType(ts.getNodeType(cur), "parenthesized_expression")) {
+        if (ts.namedChildCount(cur) == 0) return false;
+        cur = ts.namedChild(cur, 0);
+    }
+
+    const nt = ts.getNodeType(cur);
+    if (isType(nt, "sizeof_expression")) return true;
+    if (isType(nt, "number_literal")) {
+        const txt = ts.getNodeText(cur, source);
+        return std.mem.indexOfAny(u8, txt, "uU") != null;
+    }
+    if (isType(nt, "cast_expression")) {
+        const type_desc = ts.childByField(cur, "type");
+        if (ts.isNull(type_desc)) return false;
+        return isUnsignedTypeNode(type_desc, source);
+    }
+    if (isType(nt, "identifier")) {
+        const def = fn_node orelse return false;
+        return isUnsignedLocalOrParam(def, source, ts.getNodeText(cur, source));
+    }
+    return false;
+}
+
+fn checkBitwisePow2(
+    ctx: *Context,
+    node: ts.c.TSNode,
+    fn_node: ?ts.c.TSNode,
+) interface.CheckError!void {
     const op = ts.childByField(node, "operator");
     if (ts.isNull(op)) return;
 
@@ -837,6 +1064,9 @@ fn checkBitwisePow2(ctx: *Context, node: ts.c.TSNode) interface.CheckError!void 
 
     const val = std.fmt.parseInt(u64, ts.getNodeText(right, ctx.source), 0) catch 0;
     if (!isPowerOfTwo(val)) return;
+
+    const left = ts.childByField(node, "left");
+    if (ts.isNull(left) or !isUnsignedOperand(left, ctx.source, fn_node)) return;
 
     try ctx.report(
         "c/bitwise-pow2",
@@ -1104,11 +1334,12 @@ fn checkMemsetScrub(
     if (!isZeroLiteral(fill)) return;
 
     const parent_stmt = ts.parent(node) orelse return;
-    const next_sib = ts.c.ts_node_next_sibling(parent_stmt);
+    var next_sib = ts.c.ts_node_next_sibling(parent_stmt);
+    while (!ts.isNull(next_sib) and isType(ts.getNodeType(next_sib), "comment")) {
+        next_sib = ts.c.ts_node_next_sibling(next_sib);
+    }
     if (ts.isNull(next_sib)) return;
-
-    const sib_txt = ts.getNodeText(next_sib, ctx.source);
-    if (!precedesRelease(sib_txt)) return;
+    if (!precedesRelease(next_sib, ctx.source)) return;
 
     try ctx.report(
         "security/no-plain-memset-scrub",
@@ -1120,12 +1351,35 @@ fn checkMemsetScrub(
     );
 }
 
-/// True when the text after the scrub releases the buffer or jumps to the
-/// cleanup label.
-fn precedesRelease(text: []const u8) bool {
-    return std.mem.indexOf(u8, text, "free") != null or
-        std.mem.indexOf(u8, text, "return") != null or
-        std.mem.indexOf(u8, text, "cleanup:") != null;
+fn isCleanupOrReturnNode(node: ts.c.TSNode, source: []const u8) bool {
+    const nt = ts.getNodeType(node);
+    if (isType(nt, "return_statement")) return true;
+    if (isType(nt, "labeled_statement")) {
+        const label = ts.childByField(node, "label");
+        return !ts.isNull(label) and std.mem.eql(u8, ts.getNodeText(label, source), "cleanup");
+    }
+    if (isType(nt, "call_expression")) {
+        const callee = ts.childByField(node, "function");
+        return !ts.isNull(callee) and std.mem.eql(u8, ts.getNodeText(callee, source), "free");
+    }
+    return false;
+}
+
+/// True when the AST statement after the scrub is a `return`, a `cleanup:`
+/// label, or calls `free()`. Matches AST nodes instead of substrings so
+/// identifiers like `free_list` and `return_code` do not trigger.
+fn precedesRelease(stmt: ts.c.TSNode, source: []const u8) bool {
+    var cursor = ts.c.ts_tree_cursor_new(stmt);
+    defer ts.c.ts_tree_cursor_delete(&cursor);
+
+    while (true) {
+        const cur = ts.c.ts_tree_cursor_current_node(&cursor);
+        if (isCleanupOrReturnNode(cur, source)) return true;
+        if (ts.c.ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts.c.ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts.c.ts_tree_cursor_goto_parent(&cursor)) return false;
+        }
+    }
 }
 
 fn checkCalls(
@@ -1219,7 +1473,7 @@ fn visit(
     }
 
     if (isType(ntype, "binary_expression")) {
-        try checkBitwisePow2(ctx, node);
+        try checkBitwisePow2(ctx, node, current_fn);
         try checkOperatorLinebreak(ctx, node);
         try checkPostOverflowCheck(ctx, node);
     }
@@ -1396,6 +1650,41 @@ test "c/no-camel-case trigger" {
     try std.testing.expect(found);
 }
 
+test "c/no-camel-case allows uppercase acronym segments in snake_case" {
+    const allowed = [_][]const u8{
+        "static void HTTP_parser(void) {}",
+        "static void v2_API_client(void) {}",
+        "static void SHA256_ctx(void) {}",
+        "static void UUID_buf(void) {}",
+        "static void get_TLS_ctx(void) {}",
+        "static void parse_URL_v2(void) {}",
+    };
+    for (allowed) |src| {
+        var diags = try checkSource(src, "test.c");
+        defer diags.deinit(std.testing.allocator);
+        for (diags.items) |d| {
+            try std.testing.expect(!std.mem.eql(u8, d.rule_id, "c/no-camel-case"));
+        }
+    }
+
+    const rejected = [_][]const u8{
+        "static void HTTPParser(void) {}",
+        "static void sha256Ctx(void) {}",
+        "static void V2ApiClient(void) {}",
+        "static void parse_myJson(void) {}",
+        "static void Bad_name(void) {}",
+    };
+    for (rejected) |src| {
+        var diags = try checkSource(src, "test.c");
+        defer diags.deinit(std.testing.allocator);
+        var found = false;
+        for (diags.items) |d| {
+            if (std.mem.eql(u8, d.rule_id, "c/no-camel-case")) found = true;
+        }
+        try std.testing.expect(found);
+    }
+}
+
 test "c/return-var-name trigger" {
     const src = "static int32_t foo(void) { int32_t status = 0; goto cleanup; " ++
         "cleanup: return status; }";
@@ -1442,7 +1731,9 @@ test "c/explicit-int-types trigger" {
 }
 
 test "c/declarations-at-top and c/uninitialized-local trigger" {
-    const src = "static void foo(void) { int32_t a = 1; a += 1; int32_t b; }";
+    const src =
+        "static int32_t foo(int32_t x) { int32_t a = 1; a += x; " ++
+        "int32_t b; return a + b; }";
     var diags = try checkSource(src, "test.c");
     defer diags.deinit(std.testing.allocator);
     var found_top = false;
@@ -1453,6 +1744,69 @@ test "c/declarations-at-top and c/uninitialized-local trigger" {
     }
     try std.testing.expect(found_top);
     try std.testing.expect(found_uninit);
+}
+
+test "c/uninitialized-local skips unused and unconditionally overwritten locals" {
+    const cases = [_][]const u8{
+        "static void foo(void) { int32_t unused; }",
+        "static int32_t foo(int32_t x) { int32_t val; val = x + 1; return val; }",
+        "static int32_t foo(int32_t x) { int32_t res; res = x; " ++
+            "if (x < 0) { goto cleanup; } cleanup: return res; }",
+    };
+    for (cases) |src| {
+        var diags = try checkSource(src, "test.c");
+        defer diags.deinit(std.testing.allocator);
+        for (diags.items) |d| {
+            try std.testing.expect(!std.mem.eql(u8, d.rule_id, "c/uninitialized-local"));
+        }
+    }
+}
+
+test "c/uninitialized-local flags return var uninitialized before branch to cleanup" {
+    const src =
+        "static int32_t foo(int32_t x) { int32_t res; " ++
+        "if (x < 0) { goto cleanup; } res = x; cleanup: return res; }";
+    var diags = try checkSource(src, "test.c");
+    defer diags.deinit(std.testing.allocator);
+    var found = false;
+    for (diags.items) |d| {
+        if (std.mem.eql(u8, d.rule_id, "c/uninitialized-local")) found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "c/uninitialized-local handles nested block goto, switch, alias, and same-decl use" {
+    const should_flag = [_][]const u8{
+        "static int32_t foo(int32_t x) { int32_t res; " ++
+            "{ if (x < 0) { goto cleanup; } } res = x; cleanup: return res; }",
+        "static int32_t foo(int32_t k) { int32_t res; " ++
+            "switch (k) { case 1: res = 1; break; default: break; } return res; }",
+        "static int32_t foo(void) { int32_t x; int32_t *p = &x; *p = 1; return *p; }",
+        "static int32_t foo(void) { int32_t x, y = x; return y; }",
+    };
+    for (should_flag) |src| {
+        var diags = try checkSource(src, "test.c");
+        defer diags.deinit(std.testing.allocator);
+        var found = false;
+        for (diags.items) |d| {
+            if (std.mem.eql(u8, d.rule_id, "c/uninitialized-local")) found = true;
+        }
+        try std.testing.expect(found);
+    }
+
+    const should_allow = [_][]const u8{
+        "static int32_t foo(int32_t k) { int32_t res; res = 0; " ++
+            "switch (k) { case 1: res = 1; break; default: break; } return res; }",
+        "static int32_t foo(int32_t x) { int32_t res; res = x; " ++
+            "{ if (x < 0) { goto cleanup; } } cleanup: return res; }",
+    };
+    for (should_allow) |src| {
+        var diags = try checkSource(src, "test.c");
+        defer diags.deinit(std.testing.allocator);
+        for (diags.items) |d| {
+            try std.testing.expect(!std.mem.eql(u8, d.rule_id, "c/uninitialized-local"));
+        }
+    }
 }
 
 test "c/loop-counter-scope trigger" {
@@ -1543,6 +1897,20 @@ test "security/eintr-loop trigger" {
     try std.testing.expect(found);
 }
 
+test "security/eintr-loop ignores close and wrapper calls" {
+    const cases = [_][]const u8{
+        "static void foo(int32_t fd) { close(fd); }",
+        "static void foo(int32_t fd, void *buf) { xread(fd, buf, 10); }",
+    };
+    for (cases) |src| {
+        var diags = try checkSource(src, "test.c");
+        defer diags.deinit(std.testing.allocator);
+        for (diags.items) |d| {
+            try std.testing.expect(!std.mem.eql(u8, d.rule_id, "security/eintr-loop"));
+        }
+    }
+}
+
 test "security/cloexec-required trigger" {
     const src = "static void foo(void) { open(path, 0); }";
     var diags = try checkSource(src, "test.c");
@@ -1566,18 +1934,39 @@ test "security/banned-functions trigger" {
 }
 
 test "security/no-plain-memset-scrub trigger" {
-    const src = "static void foo(void *ptr) { memset(ptr, 0, 100); free(ptr); }";
-    var diags = try checkSource(src, "test.c");
-    defer diags.deinit(std.testing.allocator);
-    var found = false;
-    for (diags.items) |d| {
-        if (std.mem.eql(u8, d.rule_id, "security/no-plain-memset-scrub")) found = true;
+    const should_flag = [_][]const u8{
+        "static void foo(void *ptr) { memset(ptr, 0, 100); free(ptr); }",
+        "static void foo(void *ptr) { memset(ptr, 0, 100); /* scrub */ return; }",
+    };
+    for (should_flag) |src| {
+        var diags = try checkSource(src, "test.c");
+        defer diags.deinit(std.testing.allocator);
+        var found = false;
+        for (diags.items) |d| {
+            if (std.mem.eql(u8, d.rule_id, "security/no-plain-memset-scrub")) found = true;
+        }
+        try std.testing.expect(found);
     }
-    try std.testing.expect(found);
+}
+
+test "security/no-plain-memset-scrub ignores substring matches in identifiers" {
+    const cases = [_][]const u8{
+        "static void foo(void *ptr, int32_t *free_list) { memset(ptr, 0, 100); free_list[0] = 1; }",
+        "static void foo(void *ptr) { int32_t return_code = 0; " ++
+            "memset(ptr, 0, 100); return_code = 1; }",
+        "static void foo(void *ptr) { memset(ptr, 0, 100); my_free(ptr); }",
+    };
+    for (cases) |src| {
+        var diags = try checkSource(src, "test.c");
+        defer diags.deinit(std.testing.allocator);
+        for (diags.items) |d| {
+            try std.testing.expect(!std.mem.eql(u8, d.rule_id, "security/no-plain-memset-scrub"));
+        }
+    }
 }
 
 test "c/bitwise-pow2 trigger" {
-    const src = "static int32_t foo(int32_t x) { return x * 4; }";
+    const src = "static uint32_t foo(uint32_t x) { return x * 4; }";
     var diags = try checkSource(src, "test.c");
     defer diags.deinit(std.testing.allocator);
     var found = false;
@@ -1585,6 +1974,57 @@ test "c/bitwise-pow2 trigger" {
         if (std.mem.eql(u8, d.rule_id, "c/bitwise-pow2")) found = true;
     }
     try std.testing.expect(found);
+}
+
+test "c/bitwise-pow2 skips signed and unknown operands" {
+    const cases = [_][]const u8{
+        "static int32_t foo(int32_t x) { return x * 4; }",
+        "static int32_t foo(int32_t x) { return x / 8; }",
+        "static int32_t foo(void) { int32_t x = -4; return x / 2; }",
+        "static uint32_t foo(void) { return ext_val * 4; }",
+        "static uint32_t foo(uint32_t *p) { return (uint32_t)((uintptr_t)p * 0); }",
+        // Narrow unsigned types promote to signed int in C99.
+        "static uint32_t foo(uint8_t x) { return x * 4; }",
+        "static uint32_t foo(uint16_t x) { return x / 8; }",
+        "static uint32_t foo(unsigned char x) { return x * 2; }",
+        "static uint32_t foo(const unsigned short x) { return x * 4; }",
+        // Pointer casts, opaque typedefs, and compound expressions are skipped.
+        "static size_t foo(void *p) { return (size_t)((uint32_t *)p) * 0; }",
+        "static uint32_t foo(uint32_t *p) { return (uint32_t *)p * 4; }",
+        "typedef uint32_t my_word_t; static my_word_t foo(my_word_t x) { return x * 4; }",
+        "static uint32_t foo(uint32_t a, uint32_t b) { return (a + b) * 4; }",
+    };
+    for (cases) |src| {
+        var diags = try checkSource(src, "test.c");
+        defer diags.deinit(std.testing.allocator);
+        for (diags.items) |d| {
+            try std.testing.expect(!std.mem.eql(u8, d.rule_id, "c/bitwise-pow2"));
+        }
+    }
+}
+
+test "c/bitwise-pow2 triggers on unsigned locals, casts, and size_t" {
+    const cases = [_][]const u8{
+        "static size_t foo(size_t n) { return n / 8; }",
+        "static uint32_t foo(int32_t x) { return (uint32_t)x * 4; }",
+        "static unsigned int foo(unsigned int x) { return x * 2; }",
+        "static uint32_t foo(const uint32_t x) { return x * 4; }",
+        "static size_t foo(void) { uint64_t v = 16; return (size_t)(v / 4); }",
+        "static uint32_t foo(uint32_t a, uint32_t b) { return (uint32_t)(a + b) * 4; }",
+        "struct s { uint32_t a; uint64_t b; }; " ++
+            "static size_t foo(void) { return sizeof(struct s) * 4; }",
+        "static size_t foo(uint32_t *p) { return sizeof(*p) / 2; }",
+        "static uint32_t foo(void) { return 16u * 4; }",
+    };
+    for (cases) |src| {
+        var diags = try checkSource(src, "test.c");
+        defer diags.deinit(std.testing.allocator);
+        var found = false;
+        for (diags.items) |d| {
+            if (std.mem.eql(u8, d.rule_id, "c/bitwise-pow2")) found = true;
+        }
+        try std.testing.expect(found);
+    }
 }
 
 test "complexity/max-nesting-depth trigger" {
